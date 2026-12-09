@@ -270,7 +270,9 @@ final class ForceClickMiddleClickController {
               let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { return false }
         if pid == getpid() { return true }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
-        return app.bundleIdentifier == "com.apple.systempreferences" || app.activationPolicy == .prohibited
+        return app.bundleIdentifier == "com.apple.systempreferences"
+            || app.bundleIdentifier == "com.apple.dock"
+            || app.activationPolicy == .prohibited
     }
 
     private func perform(_ action: ForceClickMiddleClickTracker.Action, current: CGEvent) -> Bool {

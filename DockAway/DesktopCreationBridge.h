@@ -23,6 +23,8 @@ BOOL DockAwayReorderDesktop(uint64_t spaceID, uint64_t targetID);
 BOOL DockAwayAppendDesktop(uint64_t spaceID, uint64_t targetID);
 BOOL DockAwayMoveWindowToSpace(CGWindowID windowID, uint64_t targetSpaceID);
 BOOL DockAwayIsWindowOnSpace(CGWindowID windowID, uint64_t spaceID);
+/// Whether WindowServer currently has the window ordered in (open on some Space, not minimized or hidden).
+BOOL DockAwayIsWindowOrderedIn(CGWindowID windowID);
 /// Puts an all-desktops window back on every Space it's missing from. macOS
 /// strips a hidden one down to a single Space when a full-screen Space
 /// closes. Returns whether it had to.

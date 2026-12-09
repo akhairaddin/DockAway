@@ -661,6 +661,17 @@ BOOL DockAwayIsWindowOnSpace(CGWindowID windowID, uint64_t spaceID) {
     }
 }
 
+BOOL DockAwayIsWindowOrderedIn(CGWindowID windowID) {
+    @autoreleasepool {
+        if (!windowID) return NO;
+        const DockAwaySkyLightFunctions *skyLight = DockAwaySkyLight();
+        if (!skyLight->mainConnection || !skyLight->windowIsOrderedIn) return YES;
+        bool orderedIn = false;
+        if (skyLight->windowIsOrderedIn(skyLight->mainConnection(), windowID, &orderedIn) != 0) return YES;
+        return orderedIn ? YES : NO;
+    }
+}
+
 BOOL DockAwayRestoreWindowToEverySpace(CGWindowID windowID) {
     @autoreleasepool {
         if (!windowID) return NO;

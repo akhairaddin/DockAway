@@ -98,6 +98,9 @@ final class DockIconClickMinimizeController {
     private var windowCycles: [pid_t: DockAppWindowCycle] = [:]
     private(set) var mode: Mode = .disabled
     var onWillHideApplication: (() -> Void)?
+    /// Returns true when another controller just moved an off-Space window onto
+    /// the current desktop for this click so DockAway leaves activation to macOS.
+    var shouldPassThroughClick: ((pid_t) -> Bool)?
     private let operationQueue = DispatchQueue(
         label: "AK.DockAway.dock-icon-click",
         qos: .userInteractive
@@ -220,7 +223,8 @@ final class DockIconClickMinimizeController {
                 .maskCommand, .maskControl, .maskAlternate, .maskShift
             ]).isEmpty,
             let target = dockTarget(at: event.location),
-            target.processIdentifier != getpid()
+            target.processIdentifier != getpid(),
+            shouldPassThroughClick?(target.processIdentifier) != true
             else { return false }
 
             let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -302,20 +306,27 @@ final class DockIconClickMinimizeController {
         }
     }
 
+    private struct OnScreenWindow {
+        let windowID: CGWindowID
+        let bounds: CGRect
+    }
+
     private func prepareCycleAction(for processIdentifier: pid_t,
                                     appWasFrontmost: Bool) -> PreparedAction? {
         // Keep native launch, activation, unhide and single-window behavior.
         guard appWasFrontmost else { return nil }
-        let frontToBack = Self.onScreenWindowIDs(processIdentifier: processIdentifier,
-                                               preservingMissionControl: true)
+        let visibleWindows = Self.onScreenWindows(processIdentifier: processIdentifier,
+                                                  preservingMissionControl: true)
+        let frontToBack = visibleWindows.map(\.windowID)
         guard frontToBack.count > 1 else { return nil }
         let visibleIDs = Set(frontToBack)
         let application = AXUIElementCreateApplication(processIdentifier)
         // The event tap must not spend an unbounded time querying a slow app.
         let budget = AccessibilityRequestBudget(seconds: 0.08, messageLimit: 0.015)
-        guard let windows = budget.perform(on: application, {
-            application.elements(kAXWindowsAttribute)
-        }) ?? nil else { return nil }
+        let windows = Self.candidateWindows(for: application,
+                                            onScreenWindows: visibleWindows,
+                                            budget: budget)
+        guard !budget.expired, !windows.isEmpty else { return nil }
 
         var eligible: [WindowReference] = []
         for window in windows {
@@ -728,25 +739,141 @@ final class DockIconClickMinimizeController {
         }
     }
 
+    static func mergeDiscoveredWindowIDs(
+        axWindows: [CGWindowID],
+        focusedWindow: CGWindowID?,
+        mainWindow: CGWindowID?,
+        fallbackWindows: [CGWindowID]
+    ) -> [CGWindowID] {
+        var result: [CGWindowID] = []
+        var seen = Set<CGWindowID>()
+        func appendUnique(_ id: CGWindowID?) {
+            guard let id, seen.insert(id).inserted else { return }
+            result.append(id)
+        }
+        axWindows.forEach { appendUnique($0) }
+        appendUnique(focusedWindow)
+        appendUnique(mainWindow)
+        fallbackWindows.forEach { appendUnique($0) }
+        return result
+    }
+
+    private static func candidateWindows(
+        for application: AXUIElement,
+        onScreenWindows: [OnScreenWindow],
+        budget: AccessibilityRequestBudget
+    ) -> [AXUIElement] {
+        var collected: [AXUIElement] = []
+        var seenIDs = Set<CGWindowID>()
+
+        func appendIfNew(_ element: AXUIElement) {
+            guard !collected.contains(where: { CFEqual($0, element) }) else { return }
+            if let wid = budget.perform(on: element, { element.windowID }) ?? nil {
+                guard seenIDs.insert(wid).inserted else { return }
+            }
+            collected.append(element)
+        }
+
+        if let axWindows = budget.perform(on: application, {
+            application.elements(kAXWindowsAttribute)
+        }) ?? nil {
+            for window in axWindows {
+                guard !budget.expired else { return collected }
+                appendIfNew(window)
+            }
+        }
+
+        // Finder on macOS 27 can report an empty `kAXWindowsAttribute` array
+        // while still exposing its active window via focus/main attributes.
+        if !budget.expired, let focused = budget.element(kAXFocusedWindowAttribute, of: application) {
+            appendIfNew(focused)
+        }
+        if !budget.expired, let main = budget.element(kAXMainWindowAttribute, of: application) {
+            appendIfNew(main)
+        }
+
+        var remaining = onScreenWindows.filter { !seenIDs.contains($0.windowID) }
+        guard !remaining.isEmpty, !budget.expired else { return collected }
+
+        if let children = budget.perform(on: application, {
+            application.elements(kAXChildrenAttribute)
+        }) ?? nil {
+            for child in children where !budget.expired {
+                if budget.string(kAXRoleAttribute, of: child) == kAXWindowRole {
+                    appendIfNew(child)
+                }
+            }
+        }
+
+        remaining = onScreenWindows.filter { !seenIDs.contains($0.windowID) }
+        for candidate in remaining where !budget.expired && !candidate.bounds.isEmpty {
+            let probePoints = [
+                CGPoint(x: candidate.bounds.midX, y: candidate.bounds.midY),
+                CGPoint(
+                    x: candidate.bounds.minX + min(40, candidate.bounds.width * 0.25),
+                    y: candidate.bounds.minY + min(12, candidate.bounds.height * 0.25)
+                )
+            ]
+            for point in probePoints where !budget.expired {
+                var hit: AXUIElement?
+                let err = budget.perform(on: application) {
+                    AXUIElementCopyElementAtPosition(application, Float(point.x), Float(point.y), &hit)
+                }
+                guard err == .success, let hit,
+                      let ownerWindow = owningWindow(for: hit, budget: budget),
+                      (budget.perform(on: ownerWindow, { ownerWindow.windowID }) ?? nil) == candidate.windowID else {
+                    continue
+                }
+                appendIfNew(ownerWindow)
+                break
+            }
+        }
+
+        return collected
+    }
+
+    private static func owningWindow(
+        for element: AXUIElement,
+        budget: AccessibilityRequestBudget
+    ) -> AXUIElement? {
+        if let direct = budget.perform(on: element, { element.element(kAXWindowAttribute) }) ?? nil {
+            return direct
+        }
+        var current: AXUIElement? = element
+        for _ in 0..<8 {
+            guard !budget.expired, let node = current else { return nil }
+            if budget.string(kAXRoleAttribute, of: node) == kAXWindowRole {
+                return node
+            }
+            current = budget.perform(on: node, { node.element(kAXParentAttribute) }) ?? nil
+        }
+        return nil
+    }
+
     private static func standardUnminimizedWindows(
         processIdentifier: pid_t
     ) -> [WindowReference] {
+        let onScreen = Self.onScreenWindows(processIdentifier: processIdentifier)
+        guard !onScreen.isEmpty else { return [] }
+        let visibleIDs = Set(onScreen.map(\.windowID))
         let application = AXUIElementCreateApplication(processIdentifier)
         // Runs inside the Dock click's event tap. If the app can't answer in
         // time, the click passes through rather than minimizing only some windows.
         let budget = AccessibilityRequestBudget(seconds: 0.25, messageLimit: 0.05)
-        guard let windows = budget.perform(on: application, {
-            application.elements(kAXWindowsAttribute)
-        }) ?? nil else { return [] }
+        let windows = Self.candidateWindows(for: application,
+                                            onScreenWindows: onScreen,
+                                            budget: budget)
+        guard !budget.expired else { return [] }
 
         var references: [WindowReference] = []
         for window in windows {
             guard !budget.expired else { return [] }
-            guard budget.string(kAXRoleAttribute, of: window) == kAXWindowRole,
+            guard let windowID = budget.perform(on: window, { window.windowID }) ?? nil,
+                  visibleIDs.contains(windowID),
+                  budget.string(kAXRoleAttribute, of: window) == kAXWindowRole,
                   budget.string(kAXSubroleAttribute, of: window) != kAXSystemDialogSubrole,
                   (budget.perform(on: window, { window.bool(kAXMinimizedAttribute) }) ?? nil) != true,
-                  (budget.perform(on: window, { window.bool("AXFullScreen") }) ?? nil) != true,
-                  let windowID = budget.perform(on: window, { window.windowID }) ?? nil else { continue }
+                  (budget.perform(on: window, { window.bool("AXFullScreen") }) ?? nil) != true else { continue }
             var isSettable = DarwinBoolean(false)
             guard budget.perform(on: window, {
                 AXUIElementIsAttributeSettable(window, kAXMinimizedAttribute as CFString, &isSettable)
@@ -758,6 +885,11 @@ final class DockIconClickMinimizeController {
 
     nonisolated private static func onScreenWindowIDs(processIdentifier: pid_t,
                                                        preservingMissionControl: Bool = false) -> [CGWindowID] {
+        onScreenWindows(processIdentifier: processIdentifier, preservingMissionControl: preservingMissionControl).map(\.windowID)
+    }
+
+    nonisolated private static func onScreenWindows(processIdentifier: pid_t,
+                                                    preservingMissionControl: Bool = false) -> [OnScreenWindow] {
         guard let windows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -772,7 +904,10 @@ final class DockIconClickMinimizeController {
             guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processIdentifier,
                   (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else { return nil }
             guard (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue != 0 else { return nil }
-            return (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+            guard let wid = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
+            let bounds = (window[kCGWindowBounds as String] as? NSDictionary)
+                .flatMap { CGRect(dictionaryRepresentation: $0) } ?? .zero
+            return OnScreenWindow(windowID: wid, bounds: bounds)
         }
     }
 

@@ -20,9 +20,11 @@ final class ChromiumWebAppPlacementController {
     private(set) var isRunning = false
     private var launchObserver: NSObjectProtocol?
     private var activateObserver: NSObjectProtocol?
+    private var eventTap: EventTap?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var activeTrackingTasks: [pid_t: Task<Void, Never>] = [:]
+    private var lastRelocatedAt: [pid_t: TimeInterval] = [:]
 
     private enum WindowPlacementKind: Equatable {
         case chromiumWebApp
@@ -84,15 +86,28 @@ final class ChromiumWebAppPlacementController {
             }
         }
 
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
-            guard let self, self.isRunning else { return }
-            self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
+        if AXIsProcessTrusted() {
+            eventTap = EventTap(events: [.leftMouseDown]) { [weak self] type, event in
+                guard let self, self.isRunning else { return false }
+                guard type != .tapDisabledByTimeout,
+                      type != .tapDisabledByUserInput else { return false }
+                let userData = event.getIntegerValueField(.eventSourceUserData)
+                guard userData == 0 || userData == EventTap.replayedClickMarker else { return false }
+                self.handleMouseDown(at: event.location)
+                return false
+            }
         }
+        if eventTap == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+                guard let self, self.isRunning else { return }
+                self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
+            }
 
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
-            guard let self, self.isRunning else { return event }
-            self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
-            return event
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                guard let self, self.isRunning else { return event }
+                self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
+                return event
+            }
         }
     }
 
@@ -108,6 +123,8 @@ final class ChromiumWebAppPlacementController {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
             self.activateObserver = nil
         }
+        eventTap?.invalidate()
+        eventTap = nil
         if let globalMouseMonitor {
             NSEvent.removeMonitor(globalMouseMonitor)
             self.globalMouseMonitor = nil
@@ -122,6 +139,16 @@ final class ChromiumWebAppPlacementController {
         }
         activeTrackingTasks.removeAll()
         pendingTargets.removeAll()
+        lastRelocatedAt.removeAll()
+    }
+
+    func recentlyRelocated(
+        _ pid: pid_t,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        window: TimeInterval = 0.75
+    ) -> Bool {
+        guard let timestamp = lastRelocatedAt[pid] else { return false }
+        return now - timestamp <= window
     }
 
     // MARK: - Event Handling
@@ -156,6 +183,26 @@ final class ChromiumWebAppPlacementController {
                     let activeDisplays = CursorTeleportManager.activeDisplays()
                     let targetDisplayID = CursorTeleportManager.display(containing: point, in: activeDisplays) ?? CGMainDisplayID()
                     if let targetSpaceID = currentSpaceProvider?(targetDisplayID) {
+                        let pid = app.processIdentifier
+                        if Self.regularWindowCount(for: pid, on: targetDisplayID) == 0,
+                           let existing = Self.frontmostOrderedInOffSpaceWindow(
+                               for: pid,
+                               targetDisplayID: targetDisplayID,
+                               targetSpaceID: targetSpaceID
+                           ) {
+                            activeTrackingTasks[pid]?.cancel()
+                            activeTrackingTasks.removeValue(forKey: pid)
+                            pendingTargets.removeValue(forKey: pid)
+                            relocateWindowIfNeeded(
+                                processIdentifier: pid,
+                                windowID: existing.windowID,
+                                bounds: existing.bounds,
+                                targetDisplayID: targetDisplayID,
+                                targetSpaceID: targetSpaceID,
+                                activateWindow: false
+                            )
+                            return
+                        }
                         trackPendingWindow(
                             for: app,
                             targetDisplayID: targetDisplayID,
@@ -178,17 +225,23 @@ final class ChromiumWebAppPlacementController {
 
         let finderPID = finder.processIdentifier
 
-        // 1. If Trash is ALREADY open, relocate it immediately to this display/space.
+        // 1. If Trash is ALREADY open and ordered in, relocate it immediately before Dock activates Finder.
         if let trashWid = Self.findTrashWindowID(for: finderPID),
+           DockAwayIsWindowOrderedIn(trashWid),
            let info = Self.regularWindowInfo(for: trashWid, pid: finderPID) {
-            relocateWindowIfNeeded(
+            activeTrackingTasks[finderPID]?.cancel()
+            activeTrackingTasks.removeValue(forKey: finderPID)
+            pendingTargets.removeValue(forKey: finderPID)
+            if relocateWindowIfNeeded(
                 processIdentifier: finderPID,
                 windowID: trashWid,
                 bounds: info.bounds,
                 targetDisplayID: targetDisplayID,
-                targetSpaceID: targetSpaceID
-            )
-            return
+                targetSpaceID: targetSpaceID,
+                activateWindow: false
+            ) {
+                return
+            }
         }
 
         // 2. Otherwise, track pending Trash window creation.
@@ -220,6 +273,28 @@ final class ChromiumWebAppPlacementController {
         // If Finder already has a regular window on this display, let normal cycling happen.
         guard countOnTarget == 0 else { return }
 
+        // If Finder already has an open window on another Space or display, move it
+        // here on mouse-down so macOS activates Finder in place instead of sliding Spaces.
+        if let existing = Self.frontmostOrderedInOffSpaceWindow(
+            for: finderPID,
+            targetDisplayID: targetDisplayID,
+            targetSpaceID: targetSpaceID
+        ) {
+            activeTrackingTasks[finderPID]?.cancel()
+            activeTrackingTasks.removeValue(forKey: finderPID)
+            pendingTargets.removeValue(forKey: finderPID)
+            if relocateWindowIfNeeded(
+                processIdentifier: finderPID,
+                windowID: existing.windowID,
+                bounds: existing.bounds,
+                targetDisplayID: targetDisplayID,
+                targetSpaceID: targetSpaceID,
+                activateWindow: false
+            ) {
+                return
+            }
+        }
+
         let existingWids = Self.regularWindowIDs(for: finderPID)
         pendingTargets[finderPID] = PendingTarget(
             kind: .finder(existingWids: existingWids),
@@ -248,6 +323,7 @@ final class ChromiumWebAppPlacementController {
                 initiateTracking(for: app, kind: .chromiumWebApp)
             }
         } else if app.bundleIdentifier == "com.apple.finder" {
+            guard !recentlyRelocated(pid), activeTrackingTasks[pid] == nil else { return }
             let pointer = CursorTeleportManager.currentCursorQuartzPoint()
             if DockHitTesting.pointIsNearDock(pointer) {
                 let activeDisplays = CursorTeleportManager.activeDisplays()
@@ -387,7 +463,7 @@ final class ChromiumWebAppPlacementController {
                 }
 
                 // Fallback for Finder: after 300ms (iteration 6), if no new window was created,
-                // but Finder is active and has a regular window, take its frontmost regular window.
+                // but Finder is active and has an ordered-in regular window, take its frontmost one.
                 if candidateWindowID == nil, case .finder = kind, iteration >= 6,
                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     for info in windowInfo {
@@ -396,7 +472,8 @@ final class ChromiumWebAppPlacementController {
                               let widNum = info[kCGWindowNumber as String] as? UInt32,
                               let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                               let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                              bounds.width >= 100, bounds.height >= 100 else {
+                              bounds.width >= 100, bounds.height >= 100,
+                              DockAwayIsWindowOrderedIn(widNum) else {
                             continue
                         }
                         candidateWindowID = widNum
@@ -427,27 +504,73 @@ final class ChromiumWebAppPlacementController {
         windowID wid: CGWindowID,
         bounds: CGRect,
         targetDisplayID: CGDirectDisplayID,
-        targetSpaceID: UInt64
+        targetSpaceID: UInt64,
+        activateWindow: Bool = true
     ) -> Bool {
         let isAlreadyOnTargetSpace = DockAwayIsWindowOnSpace(wid, targetSpaceID)
         let currentDisplay = CursorTeleportManager.display(for: bounds, in: CursorTeleportManager.activeDisplays())
         let isWrongDisplay = currentDisplay != targetDisplayID
+        let currentSpace = currentSpaceProvider?(targetDisplayID)
 
-        if !isAlreadyOnTargetSpace || isWrongDisplay {
+        switch WindowPlacementRelocationDecision.decide(
+            isWindowOnTargetSpace: isAlreadyOnTargetSpace,
+            isWrongDisplay: isWrongDisplay,
+            currentSpaceOnTargetDisplay: currentSpace,
+            targetSpaceID: targetSpaceID
+        ) {
+        case .noChange, .skipUserLeftTargetSpace:
+            return false
+        case .relocate(let moveSpace, let repositionDisplay):
             cursorTeleportManager?.suppressNextApplicationActivationTeleport(duration: 1.2)
 
-            if !isAlreadyOnTargetSpace {
+            if moveSpace {
                 DockAwayMoveWindowToSpace(wid, targetSpaceID)
             }
 
-            DockAwayRepositionWindowToDisplay(pid, wid, CGDisplayBounds(targetDisplayID))
-            DockAwayActivateSpace(targetSpaceID)
+            if repositionDisplay {
+                DockAwayRepositionWindowToDisplay(pid, wid, CGDisplayBounds(targetDisplayID))
+            }
+
+            if activateWindow,
+               let app = NSRunningApplication(processIdentifier: pid),
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                _ = app.activate(options: [])
+            }
+
+            lastRelocatedAt[pid] = ProcessInfo.processInfo.systemUptime
             return true
         }
-        return false
     }
 
     // MARK: - Identification Helpers
+
+    static func frontmostOrderedInOffSpaceWindow(
+        for pid: pid_t,
+        targetDisplayID: CGDirectDisplayID,
+        targetSpaceID: UInt64
+    ) -> (windowID: CGWindowID, bounds: CGRect)? {
+        guard let windowInfo = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let activeDisplays = CursorTeleportManager.activeDisplays()
+        for info in windowInfo {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let ownerPID = info[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid,
+                  let wid = info[kCGWindowNumber as String] as? UInt32,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  bounds.width >= 100, bounds.height >= 100,
+                  DockAwayIsWindowOrderedIn(wid) else {
+                continue
+            }
+            let onTargetSpace = DockAwayIsWindowOnSpace(wid, targetSpaceID)
+            let onTargetDisplay = CursorTeleportManager.display(for: bounds, in: activeDisplays) == targetDisplayID
+            if !onTargetSpace || !onTargetDisplay {
+                return (wid, bounds)
+            }
+        }
+        return nil
+    }
 
     static func isManaged(pid: pid_t) -> Bool {
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {

@@ -80,14 +80,14 @@ private final class PulsingStatusDotView: NSView {
         super.layout()
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        coreLayer.bounds = CGRect(x: 0, y: 0, width: 5, height: 5)
+        coreLayer.bounds = CGRect(x: 0, y: 0, width: 4, height: 4)
         coreLayer.position = center
-        coreLayer.cornerRadius = 2.5
+        coreLayer.cornerRadius = 2
 
         for pulseLayer in pulseLayers {
-            pulseLayer.bounds = CGRect(x: 0, y: 0, width: 7, height: 7)
+            pulseLayer.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
             pulseLayer.position = center
-            pulseLayer.cornerRadius = 3.5
+            pulseLayer.cornerRadius = 3
         }
     }
 
@@ -258,7 +258,8 @@ private final class PulsingStatusDotView: NSView {
         for (index, pulseLayer) in pulseLayers.enumerated() {
             let scale = CABasicAnimation(keyPath: "transform.scale")
             scale.fromValue = 0.9
-            scale.toValue = 3.1
+            // 12 pt across at most, so the waves fade out before the title.
+            scale.toValue = 2
 
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0.58
@@ -532,9 +533,9 @@ private final class DockAwayStatusView: NSView {
     private let detailStack = NSStackView()
     private let labelStack = NSStackView()
     /// The title, app, and desktop lines share one leading edge, with the
-    /// status dot in the margin before them. The dot's pulse grows to about
-    /// 22 pt across, so the text starts clear of it.
-    private static let dotCenterInset: CGFloat = 9
+    /// status dot in the margin before them, nearer the text than the edge.
+    /// Its pulse grows to 12 pt across, ending clear of the text.
+    private static let dotCenterInset: CGFloat = 11.5
     private static let textLeadingInset: CGFloat = 19
     private let permissionAttentionView = PermissionAttentionRingView(frame: .zero)
     private let pauseResumeImageView = NonHitTestingImageView()
@@ -561,7 +562,8 @@ private final class DockAwayStatusView: NSView {
         if #available(macOS 26.0, *) {
             let glassView = NSGlassEffectView()
             glassView.style = .regular
-            glassView.cornerRadius = 8
+            // The menu's own corners, so the card's curve follows them.
+            glassView.cornerRadius = 12
             glassView.contentView = contentView
             if #available(macOS 27.0, *) {
                 glassView.effectIsInteractive = true
@@ -3643,6 +3645,9 @@ final class OnboardingPrimaryButton: NSButton {
         chromiumWebAppPlacementController.cursorTeleportManager = cursorTeleportManager
         chromiumWebAppPlacementController.currentSpaceProvider = { [weak self] displayID in
             self?.dockWatcher?.desktopSelection(on: displayID)?.currentID
+        }
+        dockIconClickMinimizeController.shouldPassThroughClick = { [weak self] pid in
+            self?.chromiumWebAppPlacementController.recentlyRelocated(pid) == true
         }
         refreshChromiumWebAppPlacementController()
         refreshFinderDeleteKeyController()
