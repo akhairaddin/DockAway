@@ -3264,8 +3264,10 @@ final class OnboardingPrimaryButton: NSButton {
     private var greenButtonFillRowView: DockSettingPersistenceRowView?
     private var menuBarBlackoutRowView: DockSettingPersistenceRowView?
     private var menuBarBlackoutAccessItem: NSMenuItem?
+    private var desktopBoxWallpaperRowView: DockSettingPersistenceRowView?
     private var rainbowAppleMenuBarRowView: DockSettingPersistenceRowView?
     private let wallpaperAccessPrompt = WallpaperAccessPrompt()
+    private let wallpaperPermissionConsentPrompt = WallpaperPermissionConsentPrompt()
     private var finderDeleteKeyRowView: DockSettingPersistenceRowView?
     private var forceClickMiddleClickRowView: DockSettingPersistenceRowView?
     private var quickLookCopyOrientationRowView: DockSettingPersistenceRowView?
@@ -5335,14 +5337,14 @@ final class OnboardingPrimaryButton: NSButton {
             indicatorSize: 14,
             helpHeading: boxWallpaperTitle,
             helpTextProvider: {
-                "Shows each desktop's own wallpaper in its box in Desktop Manager, slightly blurred behind app icons, so empty desktops are easy to spot.\n\n• Reads your wallpapers only where DockAway can already read them, so it never asks for access.\n• While it's off, DockAway doesn't look at your wallpapers for the boxes at all."
+                "Shows each desktop's own wallpaper in its box in Desktop Manager, slightly blurred behind app icons, so empty desktops are easy to spot.\n\n• If your wallpaper is in a protected folder such as Downloads or Desktop, DockAway explains why before macOS asks for access.\n• While it's off, DockAway doesn't look at your wallpapers for the boxes at all."
             }
-        ) { enabled in
-            UserDefaults.standard.set(enabled, forKey: DesktopWallpaperThumbnails.preferenceKey)
-            NotificationCenter.default.post(name: DesktopWallpaperThumbnails.didChangeNotification, object: nil)
+        ) { [weak self] enabled in
+            self?.setDesktopBoxWallpaperEnabled(enabled)
         }
         boxWallpaperRow.autoresizingMask = [.width]
         boxWallpaperItem.view = boxWallpaperRow
+        self.desktopBoxWallpaperRowView = boxWallpaperRow
 
         let keyboardNavItem = NSMenuItem(title: "Keyboard Navigation", action: nil, keyEquivalent: "")
         keyboardNavItem.view = SubmenuLabelView.keyboardNavigation()
@@ -7152,12 +7154,126 @@ final class OnboardingPrimaryButton: NSButton {
         extrasDidChange()
     }
 
-    private func setMenuBarBlackoutEnabled(_ enabled: Bool) {
+    private func setMenuBarBlackoutEnabled(_ enabled: Bool, fromOnboarding: Bool = false) {
+        if enabled && fromOnboarding {
+            WallpaperPermissionConsentState.markAcknowledged()
+            menuBarBlackoutController.allowAskingForAcknowledgedConsent()
+            DesktopWallpaperThumbnails.shared.resetAccessCache()
+        } else if enabled && WallpaperPermissionConsentState.needsConfirmation() {
+            menuBarBlackoutRowView?.setOn(false)
+            let previous = settingsMenuPreviousApplication ?? NSWorkspace.shared.frontmostApplication
+            settingsMenuPreviousApplication = nil
+            statusItem.menu?.cancelTracking()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isQuitting else { return }
+                self.wallpaperPermissionConsentPrompt.show(for: .menuBarBlackout, returningTo: previous) { [weak self] proceeded in
+                    guard let self, !self.isQuitting else { return }
+                    guard proceeded else {
+                        self.menuBarBlackoutRowView?.setOn(false)
+                        return
+                    }
+                    WallpaperPermissionConsentState.markAcknowledged()
+                    self.menuBarBlackoutController.allowAskingForAcknowledgedConsent()
+                    DesktopWallpaperThumbnails.shared.resetAccessCache()
+                    self.applyMenuBarBlackoutEnabled(true)
+                    self.verifyWallpaperAccessAfterProceed(for: .menuBarBlackout)
+                }
+            }
+            return
+        }
+        applyMenuBarBlackoutEnabled(enabled)
+    }
+
+    private func applyMenuBarBlackoutEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: MenuBarBlackoutController.preferenceKey)
         menuBarBlackoutRowView?.setOn(enabled)
         menuBarBlackoutController.setEnabled(enabled && dockAwayEnabled)
         refreshMenuBarBlackoutAccessRow()
         extrasDidChange()
+    }
+
+    private func setDesktopBoxWallpaperEnabled(_ enabled: Bool) {
+        if enabled && WallpaperPermissionConsentState.needsConfirmation() {
+            desktopBoxWallpaperRowView?.setOn(false)
+            let previous = settingsMenuPreviousApplication ?? NSWorkspace.shared.frontmostApplication
+            settingsMenuPreviousApplication = nil
+            statusItem.menu?.cancelTracking()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isQuitting else { return }
+                self.wallpaperPermissionConsentPrompt.show(for: .desktopBoxWallpapers, returningTo: previous) { [weak self] proceeded in
+                    guard let self, !self.isQuitting else { return }
+                    guard proceeded else {
+                        self.desktopBoxWallpaperRowView?.setOn(false)
+                        return
+                    }
+                    WallpaperPermissionConsentState.markAcknowledged()
+                    self.menuBarBlackoutController.allowAskingForAcknowledgedConsent()
+                    self.applyDesktopBoxWallpaperEnabled(true)
+                    self.verifyWallpaperAccessAfterProceed(for: .desktopBoxWallpapers)
+                }
+            }
+            return
+        }
+        applyDesktopBoxWallpaperEnabled(enabled)
+    }
+
+    private func applyDesktopBoxWallpaperEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: DesktopWallpaperThumbnails.preferenceKey)
+        desktopBoxWallpaperRowView?.setOn(enabled)
+        if enabled {
+            DesktopWallpaperThumbnails.shared.resetAccessCache()
+        }
+        NotificationCenter.default.post(name: DesktopWallpaperThumbnails.didChangeNotification, object: nil)
+        if enabled {
+            DesktopWallpaperThumbnails.shared.prefetchCurrentDisplays()
+        }
+    }
+
+    /// Confirms wallpaper readability after clicking Proceed (waiting for any
+    /// macOS folder permission dialog on a background queue) and shows a menu
+    /// bar popover confirming the feature is ready.
+    private func verifyWallpaperAccessAfterProceed(for feature: WallpaperPermissionConsentFeature) {
+        let urls = NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let readable = WallpaperPermissionConsentFeature.canReadWallpaperFiles(urls)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isQuitting, !self.statusMenuIsOpen else { return }
+                    let stillEnabled: Bool
+                    switch feature {
+                    case .menuBarBlackout:
+                        stillEnabled = UserDefaults.standard.bool(forKey: MenuBarBlackoutController.preferenceKey)
+                    case .desktopBoxWallpapers:
+                        stillEnabled = DesktopWallpaperThumbnails.isEnabled
+                    }
+                    guard stillEnabled else { return }
+                    if readable {
+                        if feature == .desktopBoxWallpapers {
+                            DesktopWallpaperThumbnails.shared.resetAccessCache()
+                            NotificationCenter.default.post(name: DesktopWallpaperThumbnails.didChangeNotification, object: nil)
+                            DesktopWallpaperThumbnails.shared.prefetchCurrentDisplays()
+                        }
+                        _ = self.showMenuBarPopover(
+                            symbolName: "checkmark.circle.fill",
+                            symbolDescription: "Ready",
+                            symbolColor: .systemGreen,
+                            title: feature.confirmedPopoverTitle,
+                            detail: feature.confirmedPopoverDetail(dockAwayEnabled: self.dockAwayEnabled),
+                            contentSize: NSSize(width: 360, height: 76)
+                        )
+                    } else if feature == .desktopBoxWallpapers {
+                        _ = self.showMenuBarPopover(
+                            symbolName: "exclamationmark.triangle.fill",
+                            symbolDescription: "Permission denied",
+                            symbolColor: .systemOrange,
+                            title: "Wallpaper access wasn’t allowed",
+                            detail: "Allow folder access in Privacy & Security > Files & Folders to show your wallpaper.",
+                            contentSize: NSSize(width: 360, height: 76)
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private func setRainbowAppleMenuBarEnabled(_ enabled: Bool) {
@@ -7326,7 +7442,11 @@ final class OnboardingPrimaryButton: NSButton {
                 title: "Black Out Menu Bar for Filled Screens",
                 detail: "Blacks out the menu bar while a window fills the screen",
                 control: .toggle(isOn: { defaults.bool(forKey: MenuBarBlackoutController.preferenceKey) },
-                                 setOn: { [weak self] in self?.setMenuBarBlackoutEnabled($0) })
+                                 setOn: { [weak self] in self?.setMenuBarBlackoutEnabled($0, fromOnboarding: true) }),
+                enabledNote: OnboardingExtrasOption.DisclosureNote(
+                    heading: "Wallpaper folder permission:",
+                    message: "When enabled, macOS may ask for permission to access the folder where your wallpaper is saved (such as Downloads or Desktop) so DockAway can read it and keep menu bar text white. DockAway only reads your wallpaper file."
+                )
             ),
             OnboardingExtrasOption(
                 title: "Classic Rainbow Apple Logo",

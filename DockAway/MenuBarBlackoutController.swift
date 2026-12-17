@@ -1448,6 +1448,25 @@ final class MenuBarBlackoutController {
         evaluate(checkWallpapers: true)
     }
 
+    /// Marks standard macOS Files & Folders wallpaper locations as explained
+    /// after the person acknowledged upfront consent (onboarding callout or
+    /// Settings Proceed popup), so macOS asks directly without a second
+    /// DockAway explanation alert. Still never opens any folder unless an
+    /// active desktop wallpaper lives there.
+    func allowAskingForAcknowledgedConsent() {
+        for location in MenuBarBlackoutAskingLocation.allCases {
+            locationsAllowedToAsk.insert(location)
+            locationsJustAllowed.insert(location)
+        }
+        UserDefaults.standard.set(locationsAllowedToAsk.map(\.rawValue).sorted(), forKey: Self.locationsAllowedToAskKey)
+        for (key, state) in preparedWallpapers {
+            if case .awaitingPermission = state { preparedWallpapers[key] = nil }
+        }
+        lastWallpaperCheck.removeAll()
+        guard isEnabled else { return }
+        evaluate(checkWallpapers: true)
+    }
+
     /// Without reading the wallpaper, the black only shows if the menu bar
     /// text is white already. If it isn't, DockAway says why.
     private func textIsWhiteWithoutWallpaper(_ inputs: WallpaperInputs, on display: CGDirectDisplayID) -> Bool? {

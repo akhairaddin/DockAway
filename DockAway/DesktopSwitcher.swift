@@ -731,6 +731,49 @@ final class DesktopWallpaperThumbnails {
     private var storeRead = false
     private var storeCheckedAt: TimeInterval = -1
 
+    /// Clears cached unreadable/failed lookups after the person approves
+    /// wallpaper folder access so desktop boxes immediately load thumbnails.
+    func resetAccessCache() {
+        recentURLs.removeAll()
+        failed.removeAll()
+        storeCheckedAt = -1
+    }
+
+    /// Triggers an immediate off-main-thread thumbnail read for the current
+    /// desktop on each display so macOS presents any needed folder permission
+    /// prompt right after the person clicks Proceed.
+    func prefetchCurrentDisplays() {
+        guard Self.isEnabled else { return }
+        for screen in NSScreen.screens {
+            guard let url = NSWorkspace.shared.desktopImageURL(for: screen),
+                  let readableURL = readable(url) else { continue }
+            let modified = (try? readableURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate?.timeIntervalSince1970 ?? 0
+            let key = "\(readableURL.path)|\(modified)"
+            guard thumbnails[key] == nil, !loading.contains(key), !failed.contains(key) else { continue }
+            loading.insert(key)
+            DispatchQueue.global(qos: .utility).async {
+                let image = Self.thumbnail(at: readableURL)
+                let thumbnail = Thumbnail(image: image, blurred: image.flatMap(Self.blurred))
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        let provider = DesktopWallpaperThumbnails.shared
+                        provider.loading.remove(key)
+                        guard let image = thumbnail.image, let blurred = thumbnail.blurred else {
+                            provider.failed.insert(key)
+                            return
+                        }
+                        if provider.thumbnails.count >= 16 { provider.thumbnails.removeAll() }
+                        provider.thumbnails[key] = DesktopWallpaperPreview(
+                            plain: NSImage(cgImage: image, size: .zero),
+                            blurred: NSImage(cgImage: blurred, size: .zero))
+                        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+                    }
+                }
+            }
+        }
+    }
+
     /// The picture for one desktop's box: that desktop's own wallpaper.
     func image(forSpace spaceID: UInt64, on displayID: CGDirectDisplayID,
                currentSpaceID: UInt64) -> DesktopWallpaperPreview? {

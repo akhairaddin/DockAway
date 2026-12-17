@@ -1,9 +1,16 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// One Extras setting as onboarding shows it. The actions are the same ones
 /// the Extras menu uses.
 struct OnboardingExtrasOption {
+    struct DisclosureNote {
+        let heading: String
+        let message: String
+        var symbolName: String = "info.circle.fill"
+    }
+
     enum Control {
         case toggle(isOn: () -> Bool, setOn: (Bool) -> Void)
         case choice(choices: [(value: Double, title: String)], current: () -> Double?, select: (Double) -> Void)
@@ -17,6 +24,8 @@ struct OnboardingExtrasOption {
     let control: Control
     /// Plays a preview, such as a sound, shown as a play button by the switch.
     var preview: (() -> Void)?
+    /// Tinted callout that slides out beneath the row while the toggle is on.
+    var enabledNote: DisclosureNote? = nil
 }
 
 /// The Extras card on onboarding's keyboard page.
@@ -26,6 +35,7 @@ final class OnboardingExtrasView: NSView {
         let toggle: DockMenuSwitch?
         let popUp: NSPopUpButton?
         let labels: NSView?
+        var callout: OnboardingExtrasCalloutContainer?
     }
 
     private var rows: [Row] = []
@@ -58,27 +68,56 @@ final class OnboardingExtrasView: NSView {
                 addFullWidth(makeSeparator())
             }
             addFullWidth(makeRow(for: option))
+            if let note = option.enabledNote, !rows.isEmpty {
+                let callout = OnboardingExtrasCalloutContainer(note: note, compact: compact)
+                addFullWidth(callout)
+                rows[rows.count - 1].callout = callout
+            }
         }
         updateColors()
-        refresh()
+        refresh(animated: false)
     }
 
     required init?(coder: NSCoder) { nil }
 
     /// Re-reads every setting, including changes made from the Extras menu.
     func refresh() {
+        refresh(animated: window?.isVisible == true)
+    }
+
+    private func refresh(animated: Bool, revealingCalloutFor toggledToggle: DockMenuSwitch? = nil) {
         for row in rows {
             let enabled = row.option.isEnabled()
             switch row.option.control {
             case .toggle(let isOn, _):
-                row.toggle?.state = isOn() ? .on : .off
+                let on = isOn()
+                row.toggle?.state = on ? .on : .off
                 row.toggle?.isEnabled = enabled
+                if let callout = row.callout {
+                    let shouldExpand = on && enabled
+                    let wasExpanded = callout.isExpanded
+                    callout.setExpanded(shouldExpand, animated: animated)
+                    if shouldExpand, !wasExpanded, row.toggle === toggledToggle {
+                        revealCallout(callout)
+                    }
+                }
             case .choice(let choices, let current, _):
                 let index = current().flatMap { value in choices.firstIndex { $0.value == value } }
                 row.popUp?.selectItem(at: index ?? -1)
                 row.popUp?.isEnabled = enabled
             }
             row.labels?.alphaValue = enabled ? 1 : 0.45
+        }
+    }
+
+    private func revealCallout(_ callout: OnboardingExtrasCalloutContainer) {
+        let targetHeight = callout.measuredExpandedHeight()
+        DispatchQueue.main.async { [weak self, weak callout] in
+            guard let self, let callout, callout.isExpanded else { return }
+            self.enclosingScrollView?.documentView?.layoutSubtreeIfNeeded()
+            var rect = callout.bounds
+            rect.size.height = max(rect.height, targetHeight)
+            callout.scrollToVisible(rect.insetBy(dx: 0, dy: -6))
         }
     }
 
@@ -219,7 +258,7 @@ final class OnboardingExtrasView: NSView {
         guard let row = rows.first(where: { $0.toggle === sender }),
               case .toggle(_, let setOn) = row.option.control else { return }
         setOn(sender.state == .on)
-        refresh()
+        refresh(animated: true, revealingCalloutFor: sender)
     }
 
     @objc private func choiceChanged(_ sender: NSPopUpButton) {
@@ -265,4 +304,187 @@ private struct OnboardingOptionLabel: View {
 /// Lets the play button respond to the first click, like DockMenuSwitch.
 private final class OnboardingOptionLabelHostingView: NSHostingView<OnboardingOptionLabel> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Clipping disclosure container holding a tinted callout card beneath an
+/// onboarding Extras toggle. Animates its height cleanly without squishing text.
+final class OnboardingExtrasCalloutContainer: NSView {
+    private let box = NSView()
+    private let iconView = NSImageView()
+    private let textField: NSTextField
+    private let bottomBreathingSpace: CGFloat
+    private var heightConstraint: NSLayoutConstraint!
+    private var animationGeneration: UInt = 0
+    private var isAnimating = false
+
+    private(set) var isExpanded = false
+    var displayText: String { textField.stringValue }
+    var currentHeightConstant: CGFloat { heightConstraint.constant }
+
+    init(note: OnboardingExtrasOption.DisclosureNote, compact: Bool) {
+        bottomBreathingSpace = compact ? 6 : 8
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 1.5
+        let attributed = NSMutableAttributedString()
+        attributed.append(NSAttributedString(string: note.heading + " ", attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph
+        ]))
+        attributed.append(NSAttributedString(string: note.message, attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph
+        ]))
+        textField = NSTextField(labelWithAttributedString: attributed)
+        super.init(frame: .zero)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        identifier = NSUserInterfaceItemIdentifier("onboardingExtrasCallout")
+
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 8
+        box.layer?.cornerCurve = .continuous
+        box.layer?.borderWidth = 0.5
+        box.isHidden = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: note.symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+        iconView.contentTintColor = .systemBlue
+        iconView.setAccessibilityElement(false)
+
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.isSelectable = false
+        textField.isEditable = false
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.lineBreakMode = .byWordWrapping
+        textField.maximumNumberOfLines = 0
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        box.addSubview(iconView)
+        box.addSubview(textField)
+        addSubview(box)
+
+        heightConstraint = heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            heightConstraint,
+            box.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            box.leadingAnchor.constraint(equalTo: leadingAnchor),
+            box.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            iconView.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            iconView.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+
+            textField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 7),
+            textField.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            textField.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+            textField.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8)
+        ])
+
+        alphaValue = 0
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    override func layout() {
+        super.layout()
+        let textWidth = max(120, bounds.width - 43)
+        if abs(textField.preferredMaxLayoutWidth - textWidth) > 0.5 {
+            textField.preferredMaxLayoutWidth = textWidth
+        }
+        if isExpanded && !isAnimating {
+            let target = measuredExpandedHeight()
+            if abs(heightConstraint.constant - target) > 0.5 {
+                heightConstraint.constant = target
+            }
+        }
+    }
+
+    func measuredExpandedHeight() -> CGFloat {
+        let availableWidth: CGFloat
+        if bounds.width > 100 {
+            availableWidth = bounds.width
+        } else if let superWidth = superview?.bounds.width, superWidth > 100 {
+            availableWidth = superWidth
+        } else {
+            availableWidth = 444
+        }
+        let textWidth = max(120, availableWidth - 43)
+        textField.preferredMaxLayoutWidth = textWidth
+        let measured = textField.cell?.cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: textWidth, height: .greatestFiniteMagnitude)
+        ).height ?? 32
+        let boxHeight = ceil(max(16, measured)) + 15
+        return 1 + boxHeight + bottomBreathingSpace
+    }
+
+    func setExpanded(_ expanded: Bool, animated: Bool) {
+        if expanded == isExpanded {
+            if expanded && !isAnimating {
+                heightConstraint.constant = measuredExpandedHeight()
+            }
+            return
+        }
+        isExpanded = expanded
+        animationGeneration &+= 1
+        let generation = animationGeneration
+        let targetHeight: CGFloat = expanded ? measuredExpandedHeight() : 0
+        let targetAlpha: CGFloat = expanded ? 1 : 0
+        let shouldAnimate = animated
+            && window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if expanded {
+            box.isHidden = false
+        }
+
+        if shouldAnimate {
+            isAnimating = true
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.24
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+                context.allowsImplicitAnimation = true
+                self.heightConstraint.animator().constant = targetHeight
+                self.animator().alphaValue = targetAlpha
+                self.superview?.layoutSubtreeIfNeeded()
+            }, completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.animationGeneration == generation else { return }
+                    self.isAnimating = false
+                    if !self.isExpanded {
+                        self.box.isHidden = true
+                    } else {
+                        self.heightConstraint.constant = self.measuredExpandedHeight()
+                    }
+                }
+            })
+        } else {
+            isAnimating = false
+            heightConstraint.constant = targetHeight
+            alphaValue = targetAlpha
+            box.isHidden = !expanded
+        }
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            box.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.08).cgColor
+            box.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.24).cgColor
+        }
+    }
 }

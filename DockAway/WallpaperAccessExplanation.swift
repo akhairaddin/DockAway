@@ -215,3 +215,228 @@ final class WallpaperAccessPrompt: NSObject {
         if wasShowing { DispatchQueue.main.async { [weak self] in self?.onClose() } }
     }
 }
+
+/// Which wallpaper-reading feature is requesting upfront consent before macOS
+/// asks for folder access.
+enum WallpaperPermissionConsentFeature: Equatable {
+    case menuBarBlackout
+    case desktopBoxWallpapers
+
+    var title: String { "Wallpaper Folder Permission" }
+
+    var informativeText: String {
+        switch self {
+        case .menuBarBlackout:
+            return "When enabled, macOS may ask for permission to access the folder where your wallpaper is saved (such as Downloads or Desktop) so DockAway can read it and keep menu bar text white."
+        case .desktopBoxWallpapers:
+            return "When enabled, macOS may ask for permission to access the folder where your wallpaper is saved (such as Downloads or Desktop) so DockAway can show each desktop's wallpaper in Desktop Manager."
+        }
+    }
+
+    var privacyNote: String {
+        switch self {
+        case .menuBarBlackout:
+            return "DockAway only reads your wallpaper file and keeps its temporary copy on your Mac."
+        case .desktopBoxWallpapers:
+            return "DockAway only reads your wallpaper files to draw desktop box previews on your Mac."
+        }
+    }
+
+    var confirmedPopoverTitle: String {
+        switch self {
+        case .menuBarBlackout:
+            return "Black Out Menu Bar is ready"
+        case .desktopBoxWallpapers:
+            return "Desktop Box Wallpapers are ready"
+        }
+    }
+
+    func confirmedPopoverDetail(dockAwayEnabled: Bool) -> String {
+        switch self {
+        case .menuBarBlackout:
+            return dockAwayEnabled
+                ? "DockAway can read your wallpaper and will black out the menu bar on filled screens."
+                : "It starts when you resume DockAway."
+        case .desktopBoxWallpapers:
+            return "DockAway can read your wallpaper and now shows it in your Desktop Manager boxes."
+        }
+    }
+
+    /// Checks off-main-thread whether DockAway can open each wallpaper file.
+    /// If macOS needs to ask about a protected folder (such as Downloads),
+    /// `open` waits until the person answers macOS's permission prompt.
+    nonisolated static func canReadWallpaperFiles(_ urls: [URL]) -> Bool {
+        for url in urls where url.isFileURL {
+            let descriptor = open(url.path, O_RDONLY)
+            if descriptor >= 0 {
+                close(descriptor)
+                continue
+            }
+            if errno == EPERM || errno == EACCES {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+/// Tracks whether the person has already acknowledged the wallpaper folder
+/// permission notice (via onboarding or a prior Proceed confirmation).
+enum WallpaperPermissionConsentState {
+    static let acknowledgedKey = "wallpaperFolderPermissionAcknowledged"
+    private static let askedLocationsKey = "menuBarBlackoutWallpaperLocationsAsked"
+
+    static func needsConfirmation(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.bool(forKey: acknowledgedKey) { return false }
+        if let asked = defaults.stringArray(forKey: askedLocationsKey), !asked.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    static func markAcknowledged(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: acknowledgedKey)
+    }
+}
+
+/// Native macOS Liquid Glass `NSAlert` shown when turning on Black Out Menu Bar
+/// or Show Wallpaper in Desktop Boxes from Settings for the first time.
+@MainActor
+final class WallpaperPermissionConsentPrompt: NSObject {
+    private var alert: NSAlert?
+    private var previousApplication: NSRunningApplication?
+    private var onDecision: ((Bool) -> Void)?
+
+    var isShowing: Bool { alert?.window.isVisible == true }
+
+    static func makeAlert(for feature: WallpaperPermissionConsentFeature) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = feature.title
+        alert.informativeText = feature.informativeText
+        alert.accessoryView = makePrivacyPill(text: feature.privacyNote)
+        let proceed = alert.addButton(withTitle: "Proceed")
+        proceed.keyEquivalent = "\r"
+        let back = alert.addButton(withTitle: "Back")
+        back.keyEquivalent = "\u{1b}"
+        return alert
+    }
+
+    func show(
+        for feature: WallpaperPermissionConsentFeature,
+        returningTo previous: NSRunningApplication?,
+        onDecision: @escaping (Bool) -> Void
+    ) {
+        if isShowing { close(callingDecision: false) }
+        previousApplication = previous?.processIdentifier == getpid() ? nil : previous
+        self.onDecision = onDecision
+
+        let alert = Self.makeAlert(for: feature)
+        alert.buttons[0].target = self
+        alert.buttons[0].action = #selector(handleProceed)
+        alert.buttons[1].target = self
+        alert.buttons[1].action = #selector(handleBack)
+        alert.layout()
+
+        let window = alert.window
+        window.hidesOnDeactivate = false
+        window.level = .floating
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.center()
+        self.alert = alert
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func handleProceed() {
+        finish(proceeded: true)
+    }
+
+    @objc private func handleBack() {
+        finish(proceeded: false)
+    }
+
+    private func finish(proceeded: Bool) {
+        let decision = onDecision
+        let previous = previousApplication
+        close(callingDecision: false)
+        if let previous, !previous.isTerminated {
+            previous.activate(options: [])
+        }
+        decision?(proceeded)
+    }
+
+    private func close(callingDecision: Bool) {
+        alert?.window.orderOut(nil)
+        alert = nil
+        previousApplication = nil
+        let decision = onDecision
+        onDecision = nil
+        if callingDecision { decision?(false) }
+    }
+
+    private static func makePrivacyPill(text: String) -> NSView {
+        let width: CGFloat = 292
+        let font = NSFont.systemFont(ofSize: 11.5)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 1.5
+        let attributed = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph
+        ])
+        let label = NSTextField(labelWithAttributedString: attributed)
+        label.isSelectable = false
+        label.isEditable = false
+        label.isBezeled = false
+        label.drawsBackground = false
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        let textWidth = width - 38
+        label.preferredMaxLayoutWidth = textWidth
+        let textHeight = ceil(label.cell?.cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: textWidth, height: .greatestFiniteMagnitude)
+        ).height ?? 28)
+
+        let icon = NSImageView()
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        icon.contentTintColor = .systemGreen
+        icon.setAccessibilityElement(false)
+
+        let pillHeight = max(32, textHeight + 14)
+        let pill = PrivacyAccessoryPillView(frame: NSRect(x: 0, y: 0, width: width, height: pillHeight))
+        icon.frame = NSRect(x: 10, y: pillHeight - 21, width: 14, height: 14)
+        label.frame = NSRect(x: 29, y: 7, width: textWidth, height: textHeight)
+        pill.addSubview(icon)
+        pill.addSubview(label)
+        return pill
+    }
+}
+
+private final class PrivacyAccessoryPillView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+            layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.12).cgColor
+        }
+    }
+}
