@@ -17,7 +17,7 @@
 <p align="center">A native macOS menu-bar app that manages your desktops and keeps the Dock out of the way.</p>
 
 > [!IMPORTANT]
-> **macOS 27.3+ Notice:** Starting with macOS 27.3, Apple locked down background desktop (Space) controls for third-party apps. **DockAway 2.1.9** introduces native Mission Control shortcut and Accessibility workarounds so everything keeps working on macOS 27.3+ without asking you to weaken macOS security — though not quite as seamlessly as before:
+> **macOS 27.3+ Notice:** Starting with macOS 27.3, Apple locked down background desktop (Space) controls for third-party apps. **DockAway 2.1.9** will introduce native Mission Control shortcut and Accessibility workarounds so everything keeps working on macOS 27.3+ without asking you to weaken macOS security, though not quite as seamlessly as before:
 > - **Adding, closing, and drag-reordering desktops** briefly flash Mission Control instead of happening silently in the background (closing full-screen app Spaces stays silent).
 > - **Desktop creation** follows Mission Control's built-in **16 regular desktops per display** limit (laid out in a 4 × 4 grid).
 > - **Desktop switching** uses native Mission Control keyboard shortcuts (enable *Switch to Desktop 1…16* in System Settings for 1-step switching) instead of instant silent jumps.
