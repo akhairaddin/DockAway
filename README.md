@@ -16,6 +16,15 @@
 
 <p align="center">A native macOS menu-bar app that manages your desktops and keeps the Dock out of the way.</p>
 
+> [!IMPORTANT]
+> **macOS 27.3+ Notice:** Starting with macOS 27.3, Apple locked down background desktop (Space) controls for third-party apps. **DockAway 2.1.9** introduces native Mission Control shortcut and Accessibility workarounds so everything keeps working on macOS 27.3+ without asking you to weaken macOS security — though not quite as seamlessly as before:
+> - **Adding, closing, and drag-reordering desktops** briefly flash Mission Control instead of happening silently in the background (closing full-screen app Spaces stays silent).
+> - **Desktop creation** follows Mission Control's built-in **16 regular desktops per display** limit (laid out in a 4 × 4 grid).
+> - **Desktop switching** uses native Mission Control keyboard shortcuts (enable *Switch to Desktop 1…16* in System Settings for 1-step switching) instead of instant silent jumps.
+> - **Open Web Apps & Finder on Active Desktop** still centers windows on your active display, but can no longer move existing windows across desktops in the background.
+>
+> **macOS 14–27.2 is unaffected** and keeps the original silent, instant experience.
+
 <p align="center">
   <img src="DockAway/docs/desktop-manager.png" alt="DockAway Desktop Manager showing app icons over each desktop's wallpaper, numbered desktops, and add buttons grouped across two displays" width="380">
 </p>
@@ -47,11 +56,11 @@ Use **Auto-Hide Blacklist → Choose Application…** for apps that aren't runni
 
 ## First launch and permissions
 
-Requires **macOS 14 Sonoma or newer**. Guided setup walks you through **Accessibility** and checks **Input Access**, requesting Input Monitoring only when needed. Choose **Later** if macOS asks to quit during setup, then return to DockAway and select **Continue**. The app verifies access and restarts only if necessary.
+Requires **macOS 14 Sonoma or newer**. Guided setup walks you through **Accessibility** (**System & App Protection Override** for all apps on macOS 27.3+) and checks **Input Access**, requesting Input Monitoring only when needed. Choose **Later** if macOS asks to quit during setup, then return to DockAway and select **Continue**. The app verifies access and restarts only if necessary. On macOS 27.3+, macOS shows a system menu bar activity indicator (and optional Live Activity, which you can toggle under **System & App Protection Override → DockAway**) whenever an app controls other apps.
 
 If permissions are later revoked, DockAway pauses and shows **Permission Required**. Restore access and choose **Resume** to finish setup again. Signing and notarization do not bypass these permissions.
 
-**Black Out Menu Bar for Filled Screens** reads your wallpaper. If it's somewhere macOS protects, such as Downloads, Desktop, Documents, iCloud Drive or an external disk, DockAway explains why first, then macOS asks for access to just that place. **Full Disk Access** is needed only when a wallpaper app keeps its wallpapers in its own private folder. Everything else works without either.
+**Black Out Menu Bar for Filled Screens** reads your wallpaper. If it's somewhere macOS protects, such as Downloads, Desktop, Documents, iCloud Drive or an external disk, DockAway explains why first, then macOS asks for access to just that place. **Full Disk Access** is needed only when a wallpaper app keeps its wallpapers in its own private folder (and on macOS 27.3+ can be scoped to just that folder). Everything else works without either.
 
 **Reveal delay:** On its first ready launch, DockAway removes any existing nonzero Dock reveal delay and briefly restarts the Dock. Later choices in **Dock Settings → Reveal Delay** are respected; another Dock utility can override them.
 
@@ -64,7 +73,7 @@ Sparkle checks GitHub-hosted update information and downloads releases. GitHub m
 <details>
 <summary>How it works</summary>
 
-Accessibility and workspace notifications drive window and desktop detection, backed by lightweight safety checks and cached application identities. Trackpad contacts allow early Dock hiding during desktop swipes. Mission Control transitions temporarily hold visibility decisions to avoid competing with macOS animations. Monitoring pauses during sleep and lock, and missing permissions stop monitoring safely. Some desktop and gesture capabilities depend on private macOS interfaces and can vary across OS versions or hardware.
+Accessibility and workspace notifications drive window and desktop detection, backed by lightweight safety checks and cached application identities. Trackpad contacts allow early Dock hiding during desktop swipes. Mission Control transitions temporarily hold visibility decisions to avoid competing with macOS animations. Monitoring pauses during sleep and lock, and missing permissions stop monitoring safely. Some desktop and gesture capabilities depend on private macOS interfaces and can vary across OS versions or hardware; on macOS 27.3+, where Apple's WindowManager restricts third-party bridged Space mutations, Desktop Manager switches desktops using native Mission Control shortcuts and performs desktop creation, regular-desktop removal, and drag-reordering via Mission Control Accessibility (while keeping full-screen Space closing silent and macOS 14–27.2 on the direct path).
 
 </details>
 
