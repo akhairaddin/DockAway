@@ -391,7 +391,8 @@ final class DockSettingKeyRebindRowView: NSView, NSPopoverDelegate {
             content.showKeys(keyCode: nil, modifiers: 0, message: instruction, tint: .secondaryLabelColor)
         } else {
             content.showKeys(keyCode: nil, modifiers: 0,
-                message: "Allow DockAway in Accessibility settings to record a shortcut.", tint: .systemRed)
+                message: "Allow DockAway in \(AccessibilityTrust.settingName) settings to record a shortcut.",
+                tint: .systemRed)
         }
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main

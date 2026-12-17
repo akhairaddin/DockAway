@@ -27,7 +27,7 @@ final class ChromiumWebAppPlacementController {
     private var lastRelocatedAt: [pid_t: TimeInterval] = [:]
 
     private enum WindowPlacementKind: Equatable {
-        case chromiumWebApp
+        case chromiumWebApp(existingWids: Set<CGWindowID>)
         case trash
         case finder(existingWids: Set<CGWindowID>)
         case anyNewRegularWindow(existingWids: Set<CGWindowID>)
@@ -86,7 +86,7 @@ final class ChromiumWebAppPlacementController {
             }
         }
 
-        if AXIsProcessTrusted() {
+        if AccessibilityTrust.isTrustedForAllApplications() {
             eventTap = EventTap(events: [.leftMouseDown]) { [weak self] type, event in
                 guard let self, self.isRunning else { return false }
                 guard type != .tapDisabledByTimeout,
@@ -180,34 +180,30 @@ final class ChromiumWebAppPlacementController {
                 if let app = NSWorkspace.shared.runningApplications.first(where: {
                     $0.bundleURL?.standardizedFileURL.path == bundlePath && Self.isChromiumWebApp($0)
                 }) {
+                    let pid = app.processIdentifier
+                    let existingRealWids = Self.spaceAssignedRegularWindowIDs(for: pid)
+                    // If the Chrome Web App already has an open or minimized window,
+                    // let macOS activate/restore it where it lives so Cursor Teleport
+                    // moves the cursor to the app instead of pulling the app here.
+                    guard WindowPlacementRelocationDecision.shouldRelocateChromiumWebAppDockClick(
+                        existingSpaceAssignedWindowCount: existingRealWids.count
+                    ) else {
+                        return
+                    }
                     let activeDisplays = CursorTeleportManager.activeDisplays()
                     let targetDisplayID = CursorTeleportManager.display(containing: point, in: activeDisplays) ?? CGMainDisplayID()
                     if let targetSpaceID = currentSpaceProvider?(targetDisplayID) {
-                        let pid = app.processIdentifier
-                        if Self.regularWindowCount(for: pid, on: targetDisplayID) == 0,
-                           let existing = Self.frontmostOrderedInOffSpaceWindow(
-                               for: pid,
-                               targetDisplayID: targetDisplayID,
-                               targetSpaceID: targetSpaceID
-                           ) {
-                            activeTrackingTasks[pid]?.cancel()
-                            activeTrackingTasks.removeValue(forKey: pid)
-                            pendingTargets.removeValue(forKey: pid)
-                            relocateWindowIfNeeded(
-                                processIdentifier: pid,
-                                windowID: existing.windowID,
-                                bounds: existing.bounds,
-                                targetDisplayID: targetDisplayID,
-                                targetSpaceID: targetSpaceID,
-                                activateWindow: false
-                            )
-                            return
-                        }
+                        pendingTargets[pid] = PendingTarget(
+                            kind: .chromiumWebApp(existingWids: existingRealWids),
+                            displayID: targetDisplayID,
+                            spaceID: targetSpaceID,
+                            deadline: Date().addingTimeInterval(3.0)
+                        )
                         trackPendingWindow(
                             for: app,
                             targetDisplayID: targetDisplayID,
                             targetSpaceID: targetSpaceID,
-                            kind: .chromiumWebApp
+                            kind: .chromiumWebApp(existingWids: existingRealWids)
                         )
                     }
                 }
@@ -313,14 +309,17 @@ final class ChromiumWebAppPlacementController {
 
     private func handleApplicationLaunched(_ app: NSRunningApplication) {
         guard Self.isChromiumWebApp(app) else { return }
-        initiateTracking(for: app, kind: .chromiumWebApp)
+        initiateTracking(for: app, kind: .chromiumWebApp(existingWids: []))
     }
 
     private func handleApplicationActivated(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
         if Self.isChromiumWebApp(app) {
-            if Self.visibleRegularWindowCount(for: pid) == 0 {
-                initiateTracking(for: app, kind: .chromiumWebApp)
+            let existingRealWids = Self.spaceAssignedRegularWindowIDs(for: pid)
+            if WindowPlacementRelocationDecision.shouldRelocateChromiumWebAppDockClick(
+                existingSpaceAssignedWindowCount: existingRealWids.count
+            ) {
+                initiateTracking(for: app, kind: .chromiumWebApp(existingWids: existingRealWids))
             }
         } else if app.bundleIdentifier == "com.apple.finder" {
             guard !recentlyRelocated(pid), activeTrackingTasks[pid] == nil else { return }
@@ -339,6 +338,7 @@ final class ChromiumWebAppPlacementController {
     func handleWindowCreated(processIdentifier pid: pid_t, windowElement: AXUIElement) {
         guard isRunning, Self.isManaged(pid: pid) else { return }
         guard let wid = windowElement.windowID,
+              DockAwayIsWindowOrderedIn(wid),
               let info = Self.regularWindowInfo(for: wid, pid: pid) else {
             return
         }
@@ -350,6 +350,13 @@ final class ChromiumWebAppPlacementController {
             targetDisplayID = pending.displayID
             targetSpaceID = pending.spaceID
         } else {
+            // Only relocate Chromium Web App windows that belong to an active
+            // launch or zero-window Dock click; never yank popups/windows of an
+            // already-open web app off another display.
+            if let app = NSRunningApplication(processIdentifier: pid),
+               Self.isChromiumWebApp(app) {
+                return
+            }
             let pointer = CursorTeleportManager.currentCursorQuartzPoint()
             let activeDisplays = CursorTeleportManager.activeDisplays()
             targetDisplayID = CursorTeleportManager.display(containing: pointer, in: activeDisplays) ?? CGMainDisplayID()
@@ -452,9 +459,13 @@ final class ChromiumWebAppPlacementController {
                             candidateWindowID = wid
                             candidateWindowBounds = bounds
                         }
-                    case .chromiumWebApp:
-                        candidateWindowID = wid
-                        candidateWindowBounds = bounds
+                    case .chromiumWebApp(let existingWids):
+                        if !existingWids.contains(wid),
+                           DockAwayIsWindowOrderedIn(wid),
+                           DockAwayWindowHasSpaceMembership(wid) {
+                            candidateWindowID = wid
+                            candidateWindowBounds = bounds
+                        }
                     }
 
                     if candidateWindowID != nil {
@@ -521,15 +532,20 @@ final class ChromiumWebAppPlacementController {
         case .noChange, .skipUserLeftTargetSpace:
             return false
         case .relocate(let moveSpace, let repositionDisplay):
-            cursorTeleportManager?.suppressNextApplicationActivationTeleport(duration: 1.2)
+            var movedSpace = false
+            var repositionedDisplay = false
 
             if moveSpace {
-                DockAwayMoveWindowToSpace(wid, targetSpaceID)
+                movedSpace = DockAwayMoveWindowToSpace(wid, targetSpaceID)
             }
 
             if repositionDisplay {
-                DockAwayRepositionWindowToDisplay(pid, wid, CGDisplayBounds(targetDisplayID))
+                repositionedDisplay = DockAwayRepositionWindowToDisplay(pid, wid, CGDisplayBounds(targetDisplayID))
             }
+
+            guard movedSpace || repositionedDisplay else { return false }
+
+            cursorTeleportManager?.suppressNextApplicationActivationTeleport(duration: 1.2)
 
             if activateWindow,
                let app = NSRunningApplication(processIdentifier: pid),
@@ -662,6 +678,12 @@ final class ChromiumWebAppPlacementController {
             ids.insert(wid)
         }
         return ids
+    }
+
+    /// Real regular windows assigned to at least one macOS Space (open or
+    /// minimized), ignoring Chrome's phantom spaceless helper windows.
+    static func spaceAssignedRegularWindowIDs(for pid: pid_t) -> Set<CGWindowID> {
+        Set(regularWindowIDs(for: pid).filter { DockAwayWindowHasSpaceMembership($0) })
     }
 
     /// Windows on the display's current desktop. One on another desktop, or

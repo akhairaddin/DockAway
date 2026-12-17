@@ -501,7 +501,7 @@ final class FocusOnHoverController {
     }
 
     private func start() {
-        guard timer == nil, AXIsProcessTrusted() else { return }
+        guard timer == nil, AccessibilityTrust.isTrustedForAllApplications() else { return }
         // Every preference writer lives in this process.
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,

@@ -183,10 +183,39 @@ struct DesktopNavigationShortcut {
         return DockShortcut(keyCode: CGKeyCode(key), modifiers: modifiers)
     }
 
+    static func decodeDirectDesktop(_ preferences: Any?, desktopNumber: Int) -> DockShortcut? {
+        guard (1...16).contains(desktopNumber),
+              let entries = preferences as? [String: Any],
+              let entry = entries[String(117 + desktopNumber)] as? [String: Any],
+              (entry["enabled"] as? NSNumber)?.boolValue == true,
+              let value = entry["value"] as? [String: Any],
+              value["type"] as? String == "standard",
+              let parameters = value["parameters"] as? [NSNumber],
+              parameters.count == 3 else { return nil }
+        let key = parameters[1].intValue
+        let flags = parameters[2].int64Value
+        let allowed: CGEventFlags = [.maskControl, .maskAlternate, .maskShift,
+                                     .maskCommand, .maskSecondaryFn, .maskNumericPad]
+        guard (0...127).contains(key), flags >= 0,
+              UInt64(flags) & ~allowed.rawValue == 0 else { return nil }
+        var modifiers = CGEventFlags(rawValue: UInt64(flags))
+        if (123...126).contains(key) { modifiers.insert(.maskSecondaryFn) }
+        return DockShortcut(keyCode: CGKeyCode(key), modifiers: modifiers)
+    }
+
     static func current(right: Bool) -> DockShortcut? {
         let domain = "com.apple.symbolichotkeys" as CFString
         CFPreferencesAppSynchronize(domain)
         return decode(CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, domain), right: right)
+    }
+
+    static func currentDirectDesktop(number: Int) -> DockShortcut? {
+        let domain = "com.apple.symbolichotkeys" as CFString
+        CFPreferencesAppSynchronize(domain)
+        return decodeDirectDesktop(
+            CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, domain),
+            desktopNumber: number
+        )
     }
 }
 
@@ -261,8 +290,11 @@ final class DesktopSwitcher {
         _ target: UInt64,
         initial: DesktopSelectionSnapshot,
         forceDirectJump: Bool = false,
+        allowDirectJump: Bool = true,
+        canUseDirectDesktopShortcut: Bool = false,
         snapshot: @escaping () -> DesktopSelectionSnapshot?,
         teleport: @escaping (UInt64, UInt64) async -> Bool = { _, _ in false },
+        missionControlFallback: ((UInt64) async -> Bool)? = nil,
         completion: @escaping (DesktopSwitchOutcome) -> Void
     ) {
         guard task == nil, initial.managerSpaceIDs.contains(target) else { return }
@@ -280,7 +312,8 @@ final class DesktopSwitcher {
                 }
             }
             // The native menu must finish tracking before posting a shortcut.
-            let sleepTime: UInt64 = forceDirectJump ? 20_000_000 : 150_000_000
+            let usesDirectTeleport = allowDirectJump && (forceDirectJump || initial.needsDirectJump(to: target))
+            let sleepTime: UInt64 = usesDirectTeleport ? 20_000_000 : 150_000_000
             try? await Task.sleep(nanoseconds: sleepTime)
             guard !Task.isCancelled else { return }
             let inputMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
@@ -299,15 +332,15 @@ final class DesktopSwitcher {
                 if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
                 if let localMonitor { NSEvent.removeMonitor(localMonitor) }
             }
-            guard AXIsProcessTrusted() else {
-                self.finishSwitching(id: currentSwitchID, with: "Accessibility access is required to switch desktops.", completion: completion)
+            guard AccessibilityTrust.isTrustedForAllApplications() else {
+                self.finishSwitching(id: currentSwitchID, with: "\(AccessibilityTrust.settingName) access is required to switch desktops.", completion: completion)
                 return
             }
             if initial.currentID == target {
                 self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
                 return
             }
-            if forceDirectJump || initial.needsDirectJump(to: target) {
+            if usesDirectTeleport {
                 guard let live = snapshot(), live.displayID == initial.displayID,
                       live.orderedSpaceIDs == initial.orderedSpaceIDs,
                       (live.currentID == initial.currentID || forceDirectJump),
@@ -342,7 +375,29 @@ final class DesktopSwitcher {
                 self.finishSwitching(id: currentSwitchID, with: "The direct desktop switch wasn't confirmed. No intermediate swipes were sent.", completion: completion)
                 return
             }
-            for _ in 0..<initial.orderedSpaceIDs.count {
+            // When bridged jumps are unavailable (macOS 27.3+), use macOS's
+            // direct "Switch to Desktop N" shortcut if enabled on a single display.
+            if !allowDirectJump,
+               canUseDirectDesktopShortcut,
+               let desktopIndex = initial.desktopIDs.firstIndex(of: target),
+               let directShortcut = DesktopNavigationShortcut.currentDirectDesktop(number: desktopIndex + 1),
+               Self.pointerIsOnDisplay(initial.displayID),
+               NSEvent.pressedMouseButtons == 0,
+               DesktopNavigationInput.hardwareModifiers.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty,
+               Self.post(directShortcut) {
+                for _ in 0..<15 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard let observed = snapshot(),
+                          observed.displayID == initial.displayID,
+                          observed.orderedSpaceIDs == initial.orderedSpaceIDs else { break }
+                    if observed.currentID == target {
+                        self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                        return
+                    }
+                }
+            }
+            for stepIndex in 0..<initial.orderedSpaceIDs.count {
                 guard !Task.isCancelled else { return }
                 guard let live = snapshot(), live.displayID == initial.displayID,
                       live.orderedSpaceIDs == initial.orderedSpaceIDs else {
@@ -358,6 +413,14 @@ final class DesktopSwitcher {
                     return
                 }
                 guard Self.pointerIsOnDisplay(initial.displayID) else {
+                    if stepIndex == 0, !allowDirectJump, let fallback = missionControlFallback {
+                        let switched = await fallback(target)
+                        guard !Task.isCancelled else { return }
+                        if switched || snapshot()?.currentID == target {
+                            self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                            return
+                        }
+                    }
                     self.finishSwitching(id: currentSwitchID, with: "The pointer moved to a different display.", completion: completion)
                     return
                 }
@@ -367,6 +430,14 @@ final class DesktopSwitcher {
                     return
                 }
                 guard let shortcut = DesktopNavigationShortcut.current(right: next.right) else {
+                    if !allowDirectJump, let fallback = missionControlFallback {
+                        let switched = await fallback(target)
+                        guard !Task.isCancelled else { return }
+                        if switched || snapshot()?.currentID == target {
+                            self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                            return
+                        }
+                    }
                     self.finishSwitching(id: currentSwitchID, with: "Enable Move left a space and Move right a space in System Settings > Keyboard > Keyboard Shortcuts > Mission Control.", completion: completion)
                     return
                 }
@@ -375,14 +446,16 @@ final class DesktopSwitcher {
                     return
                 }
                 var arrived = false
-                // Poll only during a user-requested switch. Give the slide time
-                // to settle before sending another key; never queue blind swipes.
+                let isFinalStep = next.id == target
+                // Poll only during a user-requested switch. Give intermediate slides
+                // time to settle before sending another key; finish immediately on
+                // the final destination.
                 for attempt in 0..<15 {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     guard !Task.isCancelled, let observed = snapshot(),
                           observed.orderedSpaceIDs == initial.orderedSpaceIDs else { break }
                     if observed.currentID != live.currentID && observed.currentID != next.id { break }
-                    if observed.currentID == next.id && attempt >= 6 {
+                    if observed.currentID == next.id && (isFinalStep || attempt >= 6) {
                         arrived = true
                         break
                     }
@@ -1803,11 +1876,21 @@ final class DesktopDisplaySectionsView: NSView {
     }
 
     func update(_ sections: [DesktopDisplaySection], showLabels: Bool,
-                enabled: Bool, canAdd: Bool, canClose: Bool, activeDisplayID: CGDirectDisplayID) {
-        let maxBoxes = sections.map { $0.snapshot.managerSpaceIDs.count + (canAdd ? 1 : 0) }.max() ?? 0
+                enabled: Bool, canAdd: Bool, canClose: Bool, canReorder: Bool = true,
+                maxDesktopsPerDisplay: Int? = nil,
+                maxColumns: Int = 5,
+                activeDisplayID: CGDirectDisplayID) {
+        func sectionCanAdd(_ section: DesktopDisplaySection) -> Bool {
+            guard canAdd else { return false }
+            if let limit = maxDesktopsPerDisplay {
+                return section.snapshot.desktopIDs.count < limit
+            }
+            return true
+        }
+        let maxBoxes = sections.map { $0.snapshot.managerSpaceIDs.count + (sectionCanAdd($0) ? 1 : 0) }.max() ?? 0
         let targetWidth: CGFloat = sections.isEmpty
             ? (bounds.width > 0 ? bounds.width : DesktopTilesView.compactRowWidth)
-            : (maxBoxes >= 5 ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth)
+            : ((maxColumns >= 5 && maxBoxes >= 5) ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth)
         let previousWidth = frame.width
         let previousWindowFrame = window?.frame
         let widthChanged = abs(previousWidth - targetWidth) > 0.5
@@ -1875,7 +1958,8 @@ final class DesktopDisplaySectionsView: NSView {
             row.label.toolTip = section.name
             row.label.isHidden = !showLabels
             row.tiles.update(section.snapshot, enabled: enabled,
-                             canAdd: canAdd, canClose: canClose,
+                             canAdd: sectionCanAdd(section), canClose: canClose, canReorder: canReorder,
+                             maxColumns: maxColumns,
                              isActiveDisplay: section.snapshot.displayID == activeDisplayID)
             // Desktop identity survives a monitor move. Seed rebuilt destination
             // controls before drawing rather than waiting for the next scan.
@@ -2225,7 +2309,7 @@ final class DesktopTilesView: NSView {
         guard externalDropTarget != nil else { return dragSlots }
         let heights = previewRowHeights
         return Self.tileFrames(count: min(desktopIDs.count + 2, heights.count * columns),
-                               width: bounds.width, heights: heights)
+                               width: bounds.width, heights: heights, maxColumns: maxColumns)
     }
 
     /// The row of tiles nearest a point, which a dragged desktop slides along
@@ -2267,9 +2351,9 @@ final class DesktopTilesView: NSView {
 
     private var previewRowHeights: [CGFloat] {
         var heights = rowHeights
-        // Resting capacity includes every desktop and the plus button. External
-        // drag previews must fit inside this geometry instead of growing NSMenu.
-        let cellCount = buttons.count + 1
+        // Resting capacity includes every desktop and, when shown, the plus button.
+        // External drag previews must fit inside this geometry instead of growing NSMenu.
+        let cellCount = buttons.count + (addButton.isHidden ? 0 : 1)
         if !buttons.isEmpty && cellCount > heights.count * columns {
             // A plus-only row has no application icons to accommodate. Do not
             // inherit the expanded height of a populated desktop in another row.
@@ -2289,7 +2373,7 @@ final class DesktopTilesView: NSView {
         let visibleCellCount = requestedCellCount - (hidesAddButton ? 1 : 0)
         externalLayoutWidth = bounds.width
         externalLayoutHeights = heights
-        let slots = Self.tileFrames(count: visibleCellCount, width: bounds.width, heights: heights)
+        let slots = Self.tileFrames(count: visibleCellCount, width: bounds.width, heights: heights, maxColumns: maxColumns)
         addButton.isHidden = desktopIDs.isEmpty || hidesAddButton
         NSAnimationContext.runAnimationGroup { context in
             context.duration = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.18 : 0
@@ -2320,8 +2404,12 @@ final class DesktopTilesView: NSView {
     static let compactRowWidth: CGFloat = 206
     static let wideRowWidth: CGFloat = 254
 
-    static func tileFrames(count: Int, width: CGFloat, heights: [CGFloat]) -> [NSRect] {
-        let cols = width >= 220 ? 5 : 4
+    static func columnCount(forWidth width: CGFloat, maxColumns: Int = 5) -> Int {
+        min(max(1, maxColumns), width >= 220 ? 5 : 4)
+    }
+
+    static func tileFrames(count: Int, width: CGFloat, heights: [CGFloat], maxColumns: Int = 5) -> [NSRect] {
+        let cols = columnCount(forWidth: width, maxColumns: maxColumns)
         let tileWidth = DesktopBoxMetrics.width
         let pitch = tilePitch
         let margin = cols == 5 ? 10 : max(8, floor((width - CGFloat(cols - 1) * pitch - tileWidth) / 2))
@@ -2359,6 +2447,7 @@ final class DesktopTilesView: NSView {
     private var hoveredID: UInt64?
     private var hoveredIndex: Int?
     private var closingEnabled = false
+    private var canCloseRegularDesktops = false
     private var hoverEnabled = false
     private var desktopIDs: [UInt64] = []
     private var latestSnapshot: DesktopSelectionSnapshot?
@@ -2439,7 +2528,8 @@ final class DesktopTilesView: NSView {
 
     private var gestureGeneration: UInt = 0
     private var animationGeneration: UInt = 0
-    private var columns: Int { bounds.width >= 220 ? 5 : 4 }
+    private var maxColumns: Int = 5
+    private var columns: Int { Self.columnCount(forWidth: bounds.width, maxColumns: maxColumns) }
     private var isAnimatingChange = false
     private var viewsPendingRemoval: [NSView] = []
 
@@ -2692,8 +2782,14 @@ final class DesktopTilesView: NSView {
         return (button, label)
     }
 
+    private func isTileClosable(at index: Int) -> Bool {
+        guard buttons.indices.contains(index) else { return false }
+        return buttons[index].representsFullscreenSpace
+            || (canCloseRegularDesktops && (latestSnapshot?.desktopIDs.count ?? 0) > 1)
+    }
+
     private func updateButtonProperties(snapshot: DesktopSelectionSnapshot?, ids: [UInt64],
-                                        enabled: Bool, canAdd: Bool, canClose: Bool) {
+                                        enabled: Bool, canAdd: Bool, canClose: Bool, canReorder: Bool) {
         let currentID = snapshot?.currentID
         let activeTileIndex = currentID.flatMap { id in
             ids.firstIndex(of: id) ?? snapshot?.associatedDesktopIndex(for: id)
@@ -2713,17 +2809,19 @@ final class DesktopTilesView: NSView {
             button.isEnabled = true
             // A full-screen app moves among its own display's tiles, like in
             // Mission Control; a desktop needs another desktop beside it.
-            button.canReorder = enabled && (button.representsFullscreenSpace
+            button.canReorder = enabled && canReorder && (button.representsFullscreenSpace
                 ? ids.count > 1
                 : (snapshot?.desktopIDs.count ?? 0) > 1)
             // Keep the app inventory tooltip intact across status refreshes.
             if button.desktopToolTip == nil { button.desktopToolTip = "Desktop \(index + 1)" }
         }
-        addButton.isHidden = ids.isEmpty
+        addButton.isHidden = ids.isEmpty || !canAdd
         if addButton.isHidden { addButton.setHovered(false, animated: false) }
         hoverEnabled = enabled
-        let hasClosableDesktops = (snapshot?.desktopIDs.count ?? 0) > 1 || !(snapshot?.fullscreenSpaceIDs.isEmpty ?? true)
-        closingEnabled = enabled && canClose && hasClosableDesktops
+        canCloseRegularDesktops = canClose
+        let hasClosableDesktops = (canClose && (snapshot?.desktopIDs.count ?? 0) > 1)
+            || !(snapshot?.fullscreenSpaceIDs.isEmpty ?? true)
+        closingEnabled = enabled && hasClosableDesktops
         closeButton.isEnabled = closingEnabled
         if !closingEnabled { closeContainer.isHidden = true }
         addButton.interactionBlocked = !enabled
@@ -2733,7 +2831,8 @@ final class DesktopTilesView: NSView {
     }
 
     func update(_ snapshot: DesktopSelectionSnapshot?, enabled: Bool, canAdd: Bool = true, canClose: Bool = false,
-                isActiveDisplay: Bool = true) {
+                canReorder: Bool = true, maxColumns: Int = 5, isActiveDisplay: Bool = true) {
+        self.maxColumns = max(1, maxColumns)
         self.isActiveDisplay = isActiveDisplay
         latestSnapshot = snapshot
         let ids = snapshot?.managerSpaceIDs ?? []
@@ -2742,7 +2841,8 @@ final class DesktopTilesView: NSView {
         if isAnimatingChange {
             if ids != desktopIDs { cancelReflowAnimations() }
             if ids == desktopIDs {
-                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled, canAdd: canAdd, canClose: canClose)
+                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
+                                       canAdd: canAdd, canClose: canClose, canReorder: canReorder)
                 needsLayout = true
                 layoutSubtreeIfNeeded()
                 return
@@ -2777,7 +2877,8 @@ final class DesktopTilesView: NSView {
             buttons = ids.compactMap { existing[$0]?.0 }
             numberLabels = ids.compactMap { existing[$0]?.1 }
             desktopIDs = ids
-            updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled, canAdd: canAdd, canClose: canClose)
+            updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
+                                   canAdd: canAdd, canClose: canClose, canReorder: canReorder)
             refreshRowHeights()
             needsLayout = true
         } else if ids != desktopIDs {
@@ -2805,7 +2906,8 @@ final class DesktopTilesView: NSView {
                     addSubview(button)
                     addSubview(label)
                 }
-                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled, canAdd: canAdd, canClose: canClose)
+                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
+                                       canAdd: canAdd, canClose: canClose, canReorder: canReorder)
                 refreshRowHeights()
                 needsLayout = true
             } else {
@@ -2854,7 +2956,8 @@ final class DesktopTilesView: NSView {
                 self.desktopIDs = newIDs
                 self.viewsPendingRemoval = viewsToRemove
 
-                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled, canAdd: canAdd, canClose: canClose)
+                updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
+                                       canAdd: canAdd, canClose: canClose, canReorder: canReorder)
 
                 // A tile changing rows leaves a copy to finish sliding off its
                 // old row. The copy is made after renumbering, so it carries the
@@ -2873,7 +2976,12 @@ final class DesktopTilesView: NSView {
                 }
 
                 let heights = previewRowHeights
-                let targetFrames = Self.tileFrames(count: newButtons.count + 1, width: bounds.width, heights: heights)
+                let targetFrames = Self.tileFrames(
+                    count: newButtons.count + (addButton.isHidden ? 0 : 1),
+                    width: bounds.width,
+                    heights: heights,
+                    maxColumns: maxColumns
+                )
 
                 let labelYOffset = numberLabelYOffset
                 for (button, label) in newAddedButtons {
@@ -2988,7 +3096,8 @@ final class DesktopTilesView: NSView {
                 })
             }
         } else {
-            updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled, canAdd: canAdd, canClose: canClose)
+            updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
+                                   canAdd: canAdd, canClose: canClose, canReorder: canReorder)
             refreshRowHeights()
             needsLayout = true
             layoutSubtreeIfNeeded()
@@ -3378,7 +3487,8 @@ final class DesktopTilesView: NSView {
         }
         let heights = previewRowHeights
 
-        let frames = Self.tileFrames(count: buttons.isEmpty ? 0 : buttons.count + 1, width: bounds.width, heights: heights)
+        let cellCount = buttons.isEmpty ? 0 : buttons.count + (addButton.isHidden ? 0 : 1)
+        let frames = Self.tileFrames(count: cellCount, width: bounds.width, heights: heights, maxColumns: maxColumns)
         let labelYOffset = numberLabelYOffset
         for (index, button) in buttons.enumerated() {
             button.frame = frames[index]
@@ -3386,7 +3496,7 @@ final class DesktopTilesView: NSView {
             let labelWidth = min(bounds.width - labelMinX, button.frame.width + 8)
             numberLabels[index].frame = NSRect(x: labelMinX, y: button.frame.maxY + labelYOffset, width: labelWidth, height: 20)
         }
-        if let last = frames.last {
+        if !addButton.isHidden, let last = frames.last {
             addButton.frame = last
         }
         dragSlots = buttons.map(\.frame)
@@ -3729,8 +3839,7 @@ final class DesktopTilesView: NSView {
                 return closeButton
             }
             if buttons.indices.contains(where: {
-                let isClosable = buttons[$0].representsFullscreenSpace || (latestSnapshot?.desktopIDs.count ?? 0) > 1
-                return isClosable && closeHitbox(for: $0).contains(local)
+                isTileClosable(at: $0) && closeHitbox(for: $0).contains(local)
             }) {
                 showCloseControl(at: local)
                 return closeButton
@@ -3772,8 +3881,7 @@ final class DesktopTilesView: NSView {
         hoveredIndex = index
         hoveredID = desktopIDs[index]
         for (offset, button) in buttons.enumerated() { button.isTileHovered = offset == index }
-        let isClosable = buttons[index].representsFullscreenSpace || (latestSnapshot?.desktopIDs.count ?? 0) > 1
-        guard isClosable else {
+        guard isTileClosable(at: index) else {
             hoveredID = nil
             hoveredIndex = nil
             closeContainer.isHidden = true
@@ -3810,8 +3918,7 @@ final class DesktopTilesView: NSView {
         guard !isAnimatingChange, closingEnabled, let hoveredID,
               let index = desktopIDs.firstIndex(of: hoveredID),
               buttons.indices.contains(index) else { return }
-        let isClosable = buttons[index].representsFullscreenSpace || (latestSnapshot?.desktopIDs.count ?? 0) > 1
-        guard isClosable else { return }
+        guard isTileClosable(at: index) else { return }
         let idToClose = hoveredID
         self.hoveredID = nil
         self.hoveredIndex = nil

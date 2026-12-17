@@ -197,7 +197,7 @@ final class FinderDeleteKeyController {
     }
 
     private func start() {
-        guard eventTap == nil, AXIsProcessTrusted() else { return }
+        guard eventTap == nil, AccessibilityTrust.isTrustedForAllApplications() else { return }
         eventTap = EventTap(events: [.keyDown, .keyUp]) { [weak self] type, event in
             self?.handle(type: type, event: event) ?? false
         }

@@ -126,9 +126,19 @@ static NSArray *DockAwayCopyCandidateWindows(pid_t pid) {
     return candidates;
 }
 
+static BOOL DockAwayAXIsTrustedForAllApplications(void) {
+    if (@available(macOS 27.3, *)) {
+        NSDictionary *options = @{
+            (__bridge id)kAXTrustedCheckOptionTargetBundleIdentifier: (__bridge id)kAXTrustedCheckTargetAllApplications
+        };
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    }
+    return AXIsProcessTrusted();
+}
+
 static BOOL DockAwayPressWindowButton(pid_t pid, CGWindowID windowID, CFStringRef attribute) {
     @autoreleasepool {
-        if (pid <= 0 || pid == getpid() || !windowID || !AXIsProcessTrusted()) return NO;
+        if (pid <= 0 || pid == getpid() || !windowID || !DockAwayAXIsTrustedForAllApplications()) return NO;
         DockAwayAXGetWindowFunction getWindowID = DockAwayAXGetWindow();
         if (!getWindowID) return NO;
         for (id object in DockAwayCopyCandidateWindows(pid)) {
@@ -157,7 +167,7 @@ static BOOL DockAwayPressWindowButton(pid_t pid, CGWindowID windowID, CFStringRe
 
 static BOOL DockAwayExitFullscreen(pid_t pid, CGWindowID windowID) {
     @autoreleasepool {
-        if (pid <= 0 || pid == getpid() || !windowID || !AXIsProcessTrusted()) return NO;
+        if (pid <= 0 || pid == getpid() || !windowID || !DockAwayAXIsTrustedForAllApplications()) return NO;
         DockAwayAXGetWindowFunction getWindowID = DockAwayAXGetWindow();
         if (!getWindowID) return NO;
         for (id object in DockAwayCopyCandidateWindows(pid)) {
@@ -280,7 +290,7 @@ static id DockAwayMenuAttribute(AXUIElementRef element, CFStringRef attribute) {
 
 NSArray<NSDictionary<NSString *, id> *> *DockAwayMissionControlShortcuts(pid_t pid) {
     @autoreleasepool {
-        if (pid <= 0 || !AXIsProcessTrusted()) return @[];
+        if (pid <= 0 || !DockAwayAXIsTrustedForAllApplications()) return @[];
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.04);
         id menu = DockAwayMenuAttribute(app, kAXMenuBarAttribute);
@@ -365,10 +375,34 @@ NSDictionary<NSNumber *, NSArray<NSNumber *> *> *DockAwayCopyDesktopApplicationP
     }
 }
 
+BOOL DockAwayBridgedSpaceOperationsAvailable(void) {
+    if (@available(macOS 27.3, *)) {
+        // Starting in macOS 27.3, WindowManager enforces the Apple-private
+        // com.apple.private.windowmanager.stubs entitlement on all
+        // SLSBridged*Operation XPC requests and rejects third-party callers.
+        return NO;
+    }
+    return YES;
+}
+
+BOOL DockAwayDesktopReorderingAvailable(void) {
+    if (!DockAwayBridgedSpaceOperationsAvailable()) return NO;
+    const DockAwaySkyLightFunctions *skyLight = DockAwaySkyLight();
+    if (!skyLight->mainConnection || !skyLight->copyManagedDisplaySpaces) return NO;
+    Class cls = NSClassFromString(@"SLSBridgedMoveManagedSpaceToDisplayIndexOperation");
+    NSMethodSignature *init = [cls instanceMethodSignatureForSelector:@selector(initWithSpaceID:displayIdentifier:index:)];
+    NSMethodSignature *perform = [cls instanceMethodSignatureForSelector:@selector(performWithWMBridgeDelegate)];
+    return init.numberOfArguments == 5 && strcmp(init.methodReturnType, "@") == 0
+        && strcmp([init getArgumentTypeAtIndex:2], "Q") == 0
+        && strcmp([init getArgumentTypeAtIndex:3], "@") == 0
+        && strcmp([init getArgumentTypeAtIndex:4], "I") == 0
+        && perform.numberOfArguments == 2 && strcmp(perform.methodReturnType, "v") == 0;
+}
+
 static BOOL DockAwayMoveDesktop(uint64_t spaceID, uint64_t targetID, BOOL after) {
     @autoreleasepool {
         @try {
-            if (!spaceID || !targetID || spaceID == targetID) return NO;
+            if (!spaceID || !targetID || spaceID == targetID || !DockAwayBridgedSpaceOperationsAvailable()) return NO;
             const DockAwaySkyLightFunctions *skyLight = DockAwaySkyLight();
             int32_t (*connection)(void) = skyLight->mainConnection;
             CFArrayRef (*copyManaged)(int32_t) = skyLight->copyManagedDisplaySpaces;
@@ -438,6 +472,7 @@ BOOL DockAwayAppendDesktop(uint64_t spaceID, uint64_t targetID) {
 BOOL DockAwayJumpToDesktop(uint64_t spaceID, uint64_t expectedCurrentID) {
     @autoreleasepool {
         @try {
+            if (!DockAwayBridgedSpaceOperationsAvailable()) return NO;
             const DockAwaySkyLightFunctions *skyLight = DockAwaySkyLight();
             int32_t (*connection)(void) = skyLight->mainConnection;
             CFArrayRef (*copyManaged)(int32_t) = skyLight->copyManagedDisplaySpaces;
@@ -567,7 +602,7 @@ static BOOL DockAwayActivateSpaceInternal(uint64_t spaceID, BOOL activatesFinder
                 [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
 
-                if (AXIsProcessTrusted()) {
+                if (DockAwayAXIsTrustedForAllApplications()) {
                     AXUIElementRef appElem = AXUIElementCreateApplication(pid);
                     if (appElem) {
                         AXUIElementSetMessagingTimeout(appElem, 0.2);
@@ -620,7 +655,7 @@ BOOL DockAwayActivateSpaceWindow(uint64_t spaceID) {
 
 BOOL DockAwayMoveWindowToSpace(CGWindowID windowID, uint64_t targetSpaceID) {
     @autoreleasepool {
-        if (!windowID || !targetSpaceID) return NO;
+        if (!windowID || !targetSpaceID || !DockAwayBridgedSpaceOperationsAvailable()) return NO;
         if (!DockAwaySkyLight()->loaded) return NO;
         Class mover = NSClassFromString(@"SLSBridgedMoveWindowsToManagedSpaceOperation");
         if (!mover) return NO;
@@ -672,6 +707,18 @@ BOOL DockAwayIsWindowOrderedIn(CGWindowID windowID) {
     }
 }
 
+BOOL DockAwayWindowHasSpaceMembership(CGWindowID windowID) {
+    @autoreleasepool {
+        if (!windowID) return NO;
+        const DockAwaySkyLightFunctions *skyLight = DockAwaySkyLight();
+        int32_t (*connection)(void) = skyLight->mainConnection;
+        CFArrayRef (*copySpaces)(int32_t, uint32_t, CFArrayRef) = skyLight->copySpacesForWindows;
+        if (!connection || !copySpaces) return YES;
+        NSArray *spaces = CFBridgingRelease(copySpaces(connection(), 7, (__bridge CFArrayRef)@[@(windowID)]));
+        return spaces.count > 0;
+    }
+}
+
 BOOL DockAwayRestoreWindowToEverySpace(CGWindowID windowID) {
     @autoreleasepool {
         if (!windowID) return NO;
@@ -716,7 +763,7 @@ BOOL DockAwayRepositionWindowToDisplay(pid_t pid, CGWindowID windowID, CGRect di
         CGFloat targetX = displayBounds.origin.x + MAX(20.0, (displayBounds.size.width - currentWidth) / 2.0);
         CGFloat targetY = displayBounds.origin.y + MAX(40.0, (displayBounds.size.height - currentHeight) / 2.0);
 
-        if (!AXIsProcessTrusted()) return NO;
+        if (!DockAwayAXIsTrustedForAllApplications()) return NO;
         AXUIElementRef appElem = AXUIElementCreateApplication(pid);
         if (!appElem) return NO;
         AXUIElementSetMessagingTimeout(appElem, 0.2);
@@ -766,6 +813,7 @@ static Class creationClass(void) {
 }
 
 BOOL DockAwayDesktopCreationAvailable(void) {
+    if (!DockAwayBridgedSpaceOperationsAvailable()) return NO;
     Class cls = creationClass();
     NSMethodSignature *initializer = [cls instanceMethodSignatureForSelector:@selector(initWithOptions:values:)];
     NSMethodSignature *perform = [cls instanceMethodSignatureForSelector:@selector(performWithWMBridgeDelegate)];
@@ -856,6 +904,7 @@ uint64_t DockAwayCreateDesktopOnDisplay(uint32_t displayID, uint64_t anchorSpace
 }
 
 BOOL DockAwayDesktopRemovalAvailable(void) {
+    if (!DockAwayBridgedSpaceOperationsAvailable()) return NO;
     creationClass(); // Load SkyLight once.
     Class cls = NSClassFromString(@"SLSBridgedSpaceDestroyOperation");
     NSMethodSignature *initializer = [cls instanceMethodSignatureForSelector:NSSelectorFromString(@"initWithSpaceID:")];

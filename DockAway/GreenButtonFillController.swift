@@ -75,7 +75,7 @@ final class GreenButtonFillController {
 
     private func start() {
         guard eventTap == nil else { return }
-        guard AXIsProcessTrusted() else {
+        guard AccessibilityTrust.isTrustedForAllApplications() else {
             dockAwayDebugLog("Green-button fill did not start: Accessibility is not trusted")
             return
         }

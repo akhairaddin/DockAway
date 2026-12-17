@@ -127,7 +127,7 @@ final class MissionControlWindowClose {
         if !value { stop(); return }
         guard !active else { return }
         guard optionsEnabled else { report("Entry blocked: options disabled"); return }
-        guard AXIsProcessTrusted() else { report("Entry blocked: Accessibility unavailable"); return }
+        guard AccessibilityTrust.isTrustedForAllApplications() else { report("Entry blocked: Accessibility unavailable"); return }
         for (pid, app) in shortcutApplications where app.isTerminated {
             shortcuts.removeValue(forKey: pid)
             shortcutApplications.removeValue(forKey: pid)
@@ -290,7 +290,7 @@ final class MissionControlWindowClose {
         }
         guard active, !suspended, !busy, pressedTarget == nil,
               ProcessInfo.processInfo.systemUptime >= readyAt else { return }
-        guard optionsEnabled, AXIsProcessTrusted() else { stop(); return }
+        guard optionsEnabled, AccessibilityTrust.isTrustedForAllApplications() else { stop(); return }
         guard let hovered = hoveredTarget(allowProximity: true) else { hide(); return }
         if UserDefaults.standard.bool(forKey: Self.keyboardPreferenceKey) { refreshShortcuts(for: hovered.pid) }
         if UserDefaults.standard.bool(forKey: Self.preferenceKey) { show(hovered) } else { hide() }

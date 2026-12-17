@@ -26,4 +26,15 @@ enum WindowPlacementRelocationDecision: Equatable {
             repositionDisplay: isWrongDisplay
         )
     }
+
+    /// Only track/relocate a Chromium web app Dock click when it currently has
+    /// zero Space-assigned regular windows (i.e. opening a brand-new window).
+    /// When the web app already has an existing window on another display or
+    /// desktop, leave it where it is so macOS activates it there and Cursor
+    /// Teleport can move the cursor to the app instead of yanking the app.
+    static func shouldRelocateChromiumWebAppDockClick(
+        existingSpaceAssignedWindowCount: Int
+    ) -> Bool {
+        existingSpaceAssignedWindowCount == 0
+    }
 }

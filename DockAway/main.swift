@@ -3,13 +3,18 @@ import IOKit.hid
 
 if CommandLine.arguments.contains("--dockaway-permission-probe") {
     // Exit before starting AppKit, observers, updater, or changing preferences.
-    // Codes 20...23 are reserved for a completed, no-prompt permission snapshot.
+    // Codes 20...26 (excluding 25) are reserved for a completed, no-prompt snapshot.
     // AX trust can lag a revocation. Corroborate it with the public posting
     // preflight, also used by Chromium to detect stale AX grants.
-    let accessibility = AXIsProcessTrusted()
+    let accessibility = AccessibilityTrust.isTrustedForAllApplications()
         && IOHIDCheckAccess(kIOHIDRequestTypePostEvent) == kIOHIDAccessTypeGranted
+    let partialAccessibility = !accessibility && AccessibilityTrust.isPartiallyTrusted()
     let input = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
-    exit(20 + (accessibility ? 1 : 0) + (input ? 2 : 0))
+    exit(PermissionProbeState.encode(
+        accessibilityGranted: accessibility,
+        inputMonitoringGranted: input,
+        accessibilityPartiallyGranted: partialAccessibility
+    ))
 } else if CommandLine.arguments.contains("--dockaway-input-monitoring-probe") {
     let access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
     exit(access == kIOHIDAccessTypeGranted ? EXIT_SUCCESS : EXIT_FAILURE)

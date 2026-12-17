@@ -8,6 +8,17 @@ import IOKit.hid
 struct PermissionSnapshot: Equatable {
     let accessibilityGranted: Bool
     let inputMonitoringGranted: Bool
+    let accessibilityPartiallyGranted: Bool
+
+    init(
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool,
+        accessibilityPartiallyGranted: Bool = false
+    ) {
+        self.accessibilityGranted = accessibilityGranted
+        self.inputMonitoringGranted = inputMonitoringGranted
+        self.accessibilityPartiallyGranted = !accessibilityGranted && accessibilityPartiallyGranted
+    }
 
     var allGranted: Bool {
         accessibilityGranted && inputMonitoringGranted
@@ -51,13 +62,27 @@ struct PermissionProbeState {
     }
 
     // Dedicated normal exit codes distinguish denied permissions from launch,
-    // signal, and unexpected-process failures. Bits are AX first, IOHID second.
+    // signal, and unexpected-process failures. Bits are full AX (1), IOHID (2),
+    // and scoped/partial AX on macOS 27.3+ (4, valid only when full AX is off).
+    static func encode(
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool,
+        accessibilityPartiallyGranted: Bool = false
+    ) -> Int32 {
+        let partialBit: Int32 = (!accessibilityGranted && accessibilityPartiallyGranted) ? 4 : 0
+        return 20
+            + (accessibilityGranted ? 1 : 0)
+            + (inputMonitoringGranted ? 2 : 0)
+            + partialBit
+    }
+
     static func decode(exitCode: Int32, normalExit: Bool) -> PermissionSnapshot? {
-        guard normalExit, (20...23).contains(exitCode) else { return nil }
+        guard normalExit, (20...26).contains(exitCode), exitCode != 25 else { return nil }
         let permissions = exitCode - 20
         return PermissionSnapshot(
             accessibilityGranted: permissions & 1 != 0,
-            inputMonitoringGranted: permissions & 2 != 0
+            inputMonitoringGranted: permissions & 2 != 0,
+            accessibilityPartiallyGranted: permissions & 4 != 0
         )
     }
 }
@@ -262,7 +287,7 @@ final class RuntimePermissionAccess {
     }
 
     nonisolated static func readSystemAccess() -> (Bool, Bool) {
-        let trusted = AXIsProcessTrusted()
+        let trusted = AccessibilityTrust.isTrustedForAllApplications()
         let canPost = IOHIDCheckAccess(kIOHIDRequestTypePostEvent) == kIOHIDAccessTypeGranted
         let canListen = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         // Exercise a read-only Accessibility operation in this process as well

@@ -196,7 +196,7 @@ final class ForceClickMiddleClickController {
     }
 
     private func start() {
-        guard eventTap == nil, AXIsProcessTrusted() else { return }
+        guard eventTap == nil, AccessibilityTrust.isTrustedForAllApplications() else { return }
         eventTap = EventTap(events: [.leftMouseDown, .leftMouseUp, .leftMouseDragged],
                             rawEventTypes: [Self.gestureEventType, Self.pressureEventType,
                                             Self.quickLookEventType]) { [weak self] type, event in

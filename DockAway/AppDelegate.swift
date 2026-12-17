@@ -2048,7 +2048,13 @@ private func laterEmphasizedText(
             .paragraphStyle: paragraphStyle
         ]
     )
-    for phrase in ["“Later”", "“Continue”"] {
+    for phrase in [
+        "“Later”",
+        "“Continue”",
+        "“+”",
+        "“Override System Protections”",
+        "“Control Your Entire Mac and All Apps”"
+    ] {
         let range = (text as NSString).range(of: phrase)
         if range.location != NSNotFound {
             attributedText.addAttribute(
@@ -2631,7 +2637,9 @@ private final class PermissionSetupView: NSView {
     private let accessibilityRow: PermissionSetupRowView
     private let inputMonitoringRow: PermissionSetupRowView
     private let instructionLabel = NSTextField(
-        wrappingLabelWithString: "Start with Accessibility so DockAway can manage Dock visibility."
+        wrappingLabelWithString: AccessibilityTrust.usesSystemProtectionOverride
+            ? "Start with System & App Protection Override (all apps) so DockAway can manage Dock visibility."
+            : "Start with Accessibility so DockAway can manage Dock visibility."
     )
     private var setupStateCode = 0
 
@@ -2639,12 +2647,16 @@ private final class PermissionSetupView: NSView {
         instructionLabel
     }
 
+    var accessibilityRowView: NSView {
+        accessibilityRow
+    }
+
     init(
         requestAccessibility: @escaping () -> Void,
         requestInputMonitoring: @escaping () -> Void
     ) {
         accessibilityRow = PermissionSetupRowView(
-            title: "Accessibility",
+            title: AccessibilityTrust.settingName,
             detail: "Allows DockAway to detect window changes and manage Dock visibility.",
             requestAction: requestAccessibility
         )
@@ -2681,12 +2693,21 @@ private final class PermissionSetupView: NSView {
 
     func update(
         accessibilityGranted: Bool,
+        accessibilityPartiallyGranted: Bool = false,
+        accessibilitySettingsOpen: Bool = false,
         inputMonitoringGranted: Bool,
         inputMonitoringRestartPending: Bool,
         inputMonitoringSettingsOpen: Bool,
         checkingPermissions: Bool = false
     ) {
         accessibilityRow.setGranted(accessibilityGranted)
+        if !accessibilityGranted && accessibilityPartiallyGranted {
+            accessibilityRow.setDetail("Open DockAway in Settings and turn on “Control Your Entire Mac and All Apps”.")
+        } else if !accessibilityGranted && accessibilitySettingsOpen && AccessibilityTrust.usesSystemProtectionOverride {
+            accessibilityRow.setDetail("Click “+” at the bottom, pick DockAway, then choose “Override System Protections”.")
+        } else {
+            accessibilityRow.setDetail("Allows DockAway to detect window changes and manage Dock visibility.")
+        }
         inputMonitoringRow.setGranted(
             inputMonitoringGranted || inputMonitoringRestartPending
         )
@@ -2708,6 +2729,10 @@ private final class PermissionSetupView: NSView {
         let newStateCode: Int
         if checkingPermissions {
             newStateCode = -1
+        } else if !accessibilityGranted && accessibilityPartiallyGranted {
+            newStateCode = 5
+        } else if !accessibilityGranted && accessibilitySettingsOpen && AccessibilityTrust.usesSystemProtectionOverride {
+            newStateCode = 6
         } else if !accessibilityGranted {
             // Recovery can leave Input Monitoring granted already. Never
             // block repairing Accessibility or imply both permissions are ready.
@@ -2750,9 +2775,28 @@ private final class PermissionSetupView: NSView {
             instructionLabel.stringValue = "Checking access… Please wait."
             instructionLabel.textColor = .secondaryLabelColor
         case 0:
-            instructionLabel.stringValue =
-                "Start with Accessibility so DockAway can manage Dock visibility."
+            instructionLabel.stringValue = AccessibilityTrust.usesSystemProtectionOverride
+                ? "Start with System & App Protection Override (all apps) so DockAway can manage Dock visibility."
+                : "Start with Accessibility so DockAway can manage Dock visibility."
             instructionLabel.textColor = .secondaryLabelColor
+        case 5:
+            let instruction =
+                "Limited to selected apps. Open DockAway in System Settings and turn on “Control Your Entire Mac and All Apps”."
+            instructionLabel.attributedStringValue = laterEmphasizedText(
+                instruction,
+                font: NSFont.systemFont(ofSize: 11.5),
+                color: .secondaryLabelColor,
+                alignment: .center
+            )
+        case 6:
+            let instruction =
+                "In System Settings: click “+” → DockAway → “Override System Protections” → confirm and allow."
+            instructionLabel.attributedStringValue = laterEmphasizedText(
+                instruction,
+                font: NSFont.systemFont(ofSize: 11.5),
+                color: .secondaryLabelColor,
+                alignment: .center
+            )
         case 1:
             let instruction =
                 "Enable Input Monitoring, then choose “Later” if macOS asks to quit and reopen."
@@ -2763,8 +2807,9 @@ private final class PermissionSetupView: NSView {
                 alignment: .center
             )
         case 2:
-            let instruction =
-                "Accessibility is ready. Enable Input Monitoring in System Settings."
+            let instruction = AccessibilityTrust.usesSystemProtectionOverride
+                ? "App control is ready. Enable Input Monitoring in System Settings."
+                : "Accessibility is ready. Enable Input Monitoring in System Settings."
             instructionLabel.attributedStringValue = laterEmphasizedText(
                 instruction,
                 font: NSFont.systemFont(ofSize: 11.5),
@@ -2772,7 +2817,7 @@ private final class PermissionSetupView: NSView {
                 alignment: .center
             )
         default:
-            let instruction = "Click “Continue” to set up keyboard navigation."
+            let instruction = "Click “Continue” to set up keyboard navigation and Extras."
             instructionLabel.attributedStringValue = laterEmphasizedText(
                 instruction,
                 font: NSFont.systemFont(ofSize: 11.5),
@@ -3302,7 +3347,10 @@ final class OnboardingPrimaryButton: NSButton {
     }
     private var automaticSuspensionReasons = Set<AutomaticSuspensionReason>()
     private var accessibilityPermissionMissing = false
+    private var accessibilityPermissionPartiallyGranted = false
+    private var accessibilitySettingsVisitInProgress = false
     private var inputMonitoringPermissionMissing = false
+    private let sapoSetupGuidePopover = SapoSetupGuidePopover()
     private var multitouchUnavailable = false
     private var dockShortcutWarning: String?
 
@@ -3746,7 +3794,12 @@ final class OnboardingPrimaryButton: NSButton {
                 : "Finish setup to activate access"
         }
         if accessibilityPermissionMissing {
-            return "Accessibility access is off"
+            if accessibilityPermissionPartiallyGranted {
+                return "App control is limited to selected apps"
+            }
+            return AccessibilityTrust.usesSystemProtectionOverride
+                ? "System & App Protection Override is off"
+                : "Accessibility access is off"
         }
         if inputMonitoringPermissionMissing {
             return "Input Monitoring is off"
@@ -4762,10 +4815,17 @@ final class OnboardingPrimaryButton: NSButton {
         let tilesItem = NSMenuItem()
         tilesItem.title = "Desktop Manager"
         tilesItem.setAccessibilityLabel("Desktop Manager")
-        let initialDesktopCount = dockWatcher?.desktopSelection(on: CGMainDisplayID())?.managerSpaceIDs.count ?? 0
-        let canAddInitial = DockAwayDesktopCreationAvailable()
+        let initialSnapshot = dockWatcher?.desktopSelection(on: CGMainDisplayID())
+        let initialDesktopCount = initialSnapshot?.managerSpaceIDs.count ?? 0
+        let initialRegularCount = initialSnapshot?.desktopIDs.count ?? 0
+        let canAddInitial = MissionControlSpaceAutomation.canAddDesktop(
+            regularDesktopCount: initialRegularCount,
+            bridgedCreationAvailable: DockAwayDesktopCreationAvailable(),
+            automationAvailable: MissionControlSpaceAutomation.isAvailable
+        )
+        let maxDesktopColumns = DockAwayDesktopCreationAvailable() ? 5 : 4
         let initialBoxes = initialDesktopCount + (canAddInitial ? 1 : 0)
-        let initialTilesWidth = initialBoxes >= 5 ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth
+        let initialTilesWidth = (maxDesktopColumns >= 5 && initialBoxes >= 5) ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth
         let tiles = DesktopDisplaySectionsView(frame: NSRect(x: 0, y: 0, width: initialTilesWidth, height: 0))
         tiles.onSelect = { [weak self] identifier in self?.selectDesktop(identifier) }
         tiles.onAdd = { [weak self] displayID in self?.addDesktop(on: displayID) }
@@ -6499,7 +6559,10 @@ final class OnboardingPrimaryButton: NSButton {
             indicatorSize: 16,
             helpHeading: menuBarBlackoutTitle,
             helpTextProvider: {
-                "Turns the menu bar black while a window fills the screen, so it blends into the window instead of showing your wallpaper.\n\n• Works on each display with its own menu bar.\n• To keep the menu bar text white on lighter wallpapers, DockAway uses a copy of your wallpaper with a black band at the top while the window fills the screen, then puts your wallpaper back.\n• Dynamic and aerial wallpapers can't be copied, so their menu bar text keeps the color macOS picks.\n• If your wallpaper is in a place macOS asks about, such as your Downloads folder, DockAway explains why it needs to read it before macOS asks.\n• Some wallpaper apps keep their wallpapers in their own private folder, which DockAway can only read with Full Disk Access. The first time that keeps the menu bar from turning black, DockAway explains why.\n• Until DockAway can read your wallpaper, \"Allow Wallpaper Access\" appears below this option.\n• Full screen apps are unaffected, since macOS hides the menu bar there."
+                let fdaNote = WallpaperAccessExplanation.macOSSupportsGranularFullDiskAccess
+                    ? "• Some wallpaper apps keep their wallpapers in their own private folder, which requires Full Disk Access (which you can allow for just that folder). The first time that keeps the menu bar from turning black, DockAway explains why."
+                    : "• Some wallpaper apps keep their wallpapers in their own private folder, which DockAway can only read with Full Disk Access. The first time that keeps the menu bar from turning black, DockAway explains why."
+                return "Turns the menu bar black while a window fills the screen, so it blends into the window instead of showing your wallpaper.\n\n• Works on each display with its own menu bar.\n• To keep the menu bar text white on lighter wallpapers, DockAway uses a copy of your wallpaper with a black band at the top while the window fills the screen, then puts your wallpaper back.\n• Dynamic and aerial wallpapers can't be copied, so their menu bar text keeps the color macOS picks.\n• If your wallpaper is in a place macOS asks about, such as your Downloads folder, DockAway explains why it needs to read it before macOS asks.\n\(fdaNote)\n• Until DockAway can read your wallpaper, \"Allow Wallpaper Access\" appears below this option.\n• Full screen apps are unaffected, since macOS hides the menu bar there."
             }
         ) { [weak self] enabled in
             self?.setMenuBarBlackoutEnabled(enabled)
@@ -6605,7 +6668,10 @@ final class OnboardingPrimaryButton: NSButton {
             indicatorSize: 16,
             helpHeading: webAppsTitle,
             helpTextProvider: {
-                "Opens Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your current desktop and display instead of grouping or opening them on another monitor.\n\n• Prevents web apps and Finder from pulling you away to a different Space or monitor.\n• Automatically places newly opened windows where your mouse is.\n• Centers the window cleanly on your active display."
+                if !DockAwayBridgedSpaceOperationsAvailable() {
+                    return "Centers Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your active display.\n\n• Automatically places newly opened windows on your active display.\n• Note: On macOS 27.3+, Apple restricts moving existing windows across Spaces, so cross-desktop relocation is unavailable."
+                }
+                return "Opens Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your current desktop and display instead of grouping or opening them on another monitor.\n\n• Prevents web apps and Finder from pulling you away to a different Space or monitor.\n• Automatically places newly opened windows where your mouse is.\n• Centers the window cleanly on your active display."
             }
         ) { [weak self] enabled in
             ChromiumWebAppPlacementController.isEnabled = enabled
@@ -9534,8 +9600,12 @@ final class OnboardingPrimaryButton: NSButton {
             if desktopTilesView?.hasActiveDesktopGesture != true {
                 desktopTilesView?.update(orderedSections, showLabels: screens.count > 1,
                     enabled: !desktopSwitcher.isSwitching && !desktopCreationInProgress,
-                    canAdd: DockAwayDesktopCreationAvailable(),
-                    canClose: DockAwayDesktopRemovalAvailable(), activeDisplayID: activeDisplayID)
+                    canAdd: canCreateDesktop,
+                    canClose: canRemoveRegularDesktop,
+                    canReorder: canReorderDesktop,
+                    maxDesktopsPerDisplay: DockAwayDesktopCreationAvailable() ? nil : MissionControlSpaceAutomation.maxRegularDesktopsPerDisplay,
+                    maxColumns: DockAwayDesktopCreationAvailable() ? 5 : 4,
+                    activeDisplayID: activeDisplayID)
             }
         }
         configureDisplayAccentTracking()
@@ -9565,6 +9635,23 @@ final class OnboardingPrimaryButton: NSButton {
             && !permissionSetupInProgress && startedPopover == nil
             && dockWatcher?.isMissionControlActive != true
             && !desktopSwitcher.isSwitching
+            && !desktopCreationInProgress
+    }
+
+    private var canCreateDesktop: Bool {
+        DockAwayDesktopCreationAvailable() || MissionControlSpaceAutomation.isAvailable
+    }
+
+    private var canRemoveRegularDesktop: Bool {
+        DockAwayDesktopRemovalAvailable() || MissionControlSpaceAutomation.isAvailable
+    }
+
+    private var canReorderDesktop: Bool {
+        DockAwayDesktopReorderingAvailable() || MissionControlSpaceAutomation.isAvailable
+    }
+
+    private var usesMissionControlSpaceAutomation: Bool {
+        !DockAwayBridgedSpaceOperationsAvailable() && MissionControlSpaceAutomation.isAvailable
     }
 
     /// The desktops of the display a swipe moves.
@@ -9614,6 +9701,7 @@ final class OnboardingPrimaryButton: NSButton {
     private func reorderDesktop(_ source: UInt64, onto target: UInt64, after: Bool = false) {
         desktopInteractionTrace("reorder requested")
         guard isDesktopManagerEnabled, !desktopCreationInProgress, !desktopSwitcher.isSwitching,
+              canReorderDesktop,
               let before = desktopDisplaySections.first(where: { $0.snapshot.managerSpaceIDs.contains(source) })?.snapshot,
               let destination = desktopDisplaySections.first(where: { $0.snapshot.managerSpaceIDs.contains(target) })?.snapshot,
               dockWatcher?.desktopSelection(on: before.displayID)?.orderedSpaceIDs == before.orderedSpaceIDs else { return }
@@ -9631,14 +9719,40 @@ final class OnboardingPrimaryButton: NSButton {
             guard let order = before.reorderedSpaceIDs(moving: source, onto: target) else { return }
             expected = order
         }
+        let useMissionControlFallback = !DockAwayDesktopReorderingAvailable()
+        let shouldRestoreMenu = useMissionControlFallback && statusMenuIsOpen
+        let hadKeyboardFocus = desktopTilesView?.currentKeyboardTarget != nil
         if statusMenuIsOpen { pendingDisplayLayoutRefresh = true }
         desktopCreationInProgress = true
         refreshDesktopTiles()
+        if useMissionControlFallback {
+            settingsMenuPreviousApplication = nil
+            statusItem.menu?.cancelTracking()
+            dockWatcher?.suppressMissionControlAssistants = true
+        }
         Task { [weak self] in
+            if useMissionControlFallback {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
             let sent = await Task.detached(priority: .userInitiated) {
-                after ? DockAwayAppendDesktop(source, target) : DockAwayReorderDesktop(source, target)
+                if useMissionControlFallback {
+                    return MissionControlSpaceAutomation.reorderDesktop(
+                        source: source,
+                        sourceDisplayID: before.displayID,
+                        target: target,
+                        targetDisplayID: destination.displayID,
+                        after: after,
+                        expectedSourceOrder: expected,
+                        expectedDestinationOrder: crossesDisplays ? expectedDestination : nil
+                    )
+                }
+                return after ? DockAwayAppendDesktop(source, target) : DockAwayReorderDesktop(source, target)
             }.value
             guard let self, !self.isQuitting else { return }
+            if useMissionControlFallback {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                self.dockWatcher?.suppressMissionControlAssistants = false
+            }
             var confirmed = false
             if sent {
                 for _ in 0..<20 {
@@ -9660,6 +9774,11 @@ final class OnboardingPrimaryButton: NSButton {
                 alert.messageText = crossesDisplays ? "Desktop move wasn't confirmed" : "Desktop reorder wasn't confirmed"
                 alert.informativeText = "macOS did not confirm the requested order. Check Mission Control before trying again. No automatic retries were made."
                 alert.runModal()
+            } else if shouldRestoreMenu {
+                if hadKeyboardFocus {
+                    self.pendingRestoredKeyboardSpaceID = source
+                }
+                self.restoreMenuAfterDesktopRemoval(true)
             }
         }
     }
@@ -9704,20 +9823,44 @@ final class OnboardingPrimaryButton: NSButton {
             return
         }
         let shouldMoveCursor = crossesDisplays && (UserDefaults.standard.object(forKey: "moveCursorToSelectedDisplay") as? Bool ?? true)
+        let bridgedAvailable = DockAwayBridgedSpaceOperationsAvailable()
+        if !bridgedAvailable,
+           crossesDisplays,
+           shouldMoveCursor,
+           CGDisplayIsActive(initial.displayID) != 0,
+           NSEvent.pressedMouseButtons == 0 {
+            let currentPointer = CGEvent(source: nil)?.location
+            let bounds = CGDisplayBounds(initial.displayID)
+            if currentPointer == nil || !bounds.contains(currentPointer!) {
+                CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+            }
+        }
         // Prevent menuDidClose from reactivating the previous application on the old desktop,
         // which triggers an incomplete macOS slide animation back to the origin space.
         settingsMenuPreviousApplication = nil
         focusOnHoverController.beginSpaceTransition()
         statusItem.menu?.cancelTracking()
         desktopSwitcher.switchTo(identifier, initial: initial,
-            forceDirectJump: true, snapshot: { [weak self] in
+            forceDirectJump: bridgedAvailable,
+            allowDirectJump: bridgedAvailable,
+            canUseDirectDesktopShortcut: desktopDisplaySections.count == 1,
+            snapshot: { [weak self] in
             guard let self, !self.isQuitting else { return nil }
             return self.dockWatcher?.desktopSelection(on: initial.displayID)
         }, teleport: { target, current in
             await Task.detached(priority: .userInitiated) {
                 DockAwayJumpToDesktop(target, current)
             }.value
-        }, completion: { [weak self] outcome in
+        }, missionControlFallback: (!bridgedAvailable && MissionControlSpaceAutomation.isAvailable) ? { [weak self] target in
+            guard let self, !self.isQuitting else { return false }
+            self.dockWatcher?.suppressMissionControlAssistants = true
+            let switched = await Task.detached(priority: .userInitiated) {
+                MissionControlSpaceAutomation.switchToSpace(target, on: initial.displayID)
+            }.value
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            self.dockWatcher?.suppressMissionControlAssistants = false
+            return switched
+        } : nil, completion: { [weak self] outcome in
             guard let self else { return }
             if outcome == .arrived {
                 if shouldMoveCursor,
@@ -9731,12 +9874,14 @@ final class OnboardingPrimaryButton: NSButton {
                 }
                 // An empty desktop keeps the current app in front, as a
                 // native switch does; activating Finder would slide back.
-                #if DEBUG
-                let activated = DockAwayActivateSpaceWindow(identifier)
-                self.traceDesktopArrival(identifier, on: initial.displayID, activatedWindow: activated)
-                #else
-                _ = DockAwayActivateSpaceWindow(identifier)
-                #endif
+                if bridgedAvailable {
+                    #if DEBUG
+                    let activated = DockAwayActivateSpaceWindow(identifier)
+                    self.traceDesktopArrival(identifier, on: initial.displayID, activatedWindow: activated)
+                    #else
+                    _ = DockAwayActivateSpaceWindow(identifier)
+                    #endif
+                }
             }
             self.dockWatcher?.refreshStatus()
             self.refreshDesktopTiles()
@@ -9762,6 +9907,7 @@ final class OnboardingPrimaryButton: NSButton {
         guard attemptsRemaining > 0 else {
             if pendingDesktopMenuRestoreGeneration == generation {
                 pendingDesktopMenuRestoreGeneration = nil
+                pendingRestoredKeyboardSpaceID = nil
             }
             return
         }
@@ -9809,9 +9955,80 @@ final class OnboardingPrimaryButton: NSButton {
         let isFullscreen = before.fullscreenSpaceIDs.contains(identifier)
         let isRegular = before.desktopIDs.contains(identifier)
 
-        guard isFullscreen || (isRegular && before.desktopIDs.count > 1 && DockAwayDesktopRemovalAvailable()) else {
+        guard isFullscreen || (isRegular && before.desktopIDs.count > 1 && canRemoveRegularDesktop) else {
             restoreMenuAfterDesktopRemoval(restoreMenu)
             return false
+        }
+
+        if !isFullscreen && !DockAwayDesktopRemovalAvailable() {
+            let hadKeyboardFocus = desktopTilesView?.currentKeyboardTarget != nil
+            let shouldRestoreMenu = statusMenuIsOpen || restoreMenu
+            let preferredExitSpaceID: UInt64
+            let restoredFocusSpaceID: UInt64?
+            if before.currentID == identifier,
+               let index = before.desktopIDs.firstIndex(of: identifier) {
+                let neighbor = before.desktopIDs[index + 1 < before.desktopIDs.count ? index + 1 : index - 1]
+                preferredExitSpaceID = neighbor
+                restoredFocusSpaceID = shouldRestoreMenu ? neighbor : nil
+            } else {
+                preferredExitSpaceID = before.currentID
+                if shouldRestoreMenu && hadKeyboardFocus,
+                   let index = before.managerSpaceIDs.firstIndex(of: identifier),
+                   before.managerSpaceIDs.count > 1 {
+                    let successorIndex = index + 1 < before.managerSpaceIDs.count ? index + 1 : index - 1
+                    restoredFocusSpaceID = before.managerSpaceIDs[successorIndex]
+                } else {
+                    restoredFocusSpaceID = nil
+                }
+            }
+            settingsMenuPreviousApplication = nil
+            statusItem.menu?.cancelTracking()
+            dockWatcher?.suppressMissionControlAssistants = true
+            desktopCreationInProgress = true
+            refreshDesktopTiles()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                let sent = await Task.detached(priority: .userInitiated) {
+                    MissionControlSpaceAutomation.removeDesktop(
+                        spaceID: identifier,
+                        on: display,
+                        preferredExitSpaceID: preferredExitSpaceID
+                    )
+                }.value
+                guard let self, !self.isQuitting else { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                self.dockWatcher?.suppressMissionControlAssistants = false
+                var confirmed = false
+                if sent {
+                    for _ in 0..<20 {
+                        if let current = self.dockWatcher?.desktopSelection(on: display),
+                           !current.orderedSpaceIDs.contains(identifier) {
+                            confirmed = true
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                    }
+                }
+                self.desktopCreationInProgress = false
+                self.dockWatcher?.refreshStatus()
+                self.updateDockAwayMenuState()
+                if !confirmed {
+                    self.pendingRestoredKeyboardSpaceID = nil
+                    self.cancelContinuousDelete()
+                    self.statusItem.menu?.cancelTracking()
+                    let alert = NSAlert()
+                    alert.messageText = "Desktop removal wasn't confirmed"
+                    alert.informativeText = "macOS did not confirm that the desktop was closed. Some windows may already have moved to another desktop. Check Mission Control before trying again."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                } else {
+                    if let restoredFocusSpaceID {
+                        self.pendingRestoredKeyboardSpaceID = restoredFocusSpaceID
+                    }
+                    self.restoreMenuAfterDesktopRemoval(shouldRestoreMenu)
+                }
+            }
+            return true
         }
 
         if !isFullscreen && before.currentID == identifier {
@@ -9934,7 +10151,8 @@ final class OnboardingPrimaryButton: NSButton {
               continuousDeleteTimer == nil,
               !desktopCreationInProgress,
               !desktopSwitcher.isSwitching,
-              DockAwayDesktopRemovalAvailable() else { return }
+              !usesMissionControlSpaceAutomation,
+              canRemoveRegularDesktop else { return }
         let hasDeletableDesktop = desktopDisplaySections.contains {
             $0.snapshot.desktopIDs.count > 1 || !$0.snapshot.fullscreenSpaceIDs.isEmpty
         }
@@ -9992,7 +10210,8 @@ final class OnboardingPrimaryButton: NSButton {
         guard continuousAddTimer == nil,
               !desktopCreationInProgress,
               !desktopSwitcher.isSwitching,
-              DockAwayDesktopCreationAvailable(),
+              !usesMissionControlSpaceAutomation,
+              canCreateDesktop,
               case .add = desktopTilesView?.currentKeyboardTarget else { return }
         scheduleContinuousAddIfNeeded()
     }
@@ -10042,9 +10261,59 @@ final class OnboardingPrimaryButton: NSButton {
     @discardableResult
     private func addDesktop(on displayID: CGDirectDisplayID) -> Bool {
         guard isDesktopManagerEnabled, !desktopCreationInProgress, !desktopSwitcher.isSwitching,
-              DockAwayDesktopCreationAvailable(),
+              canCreateDesktop,
               let before = dockWatcher?.desktopSelection(on: displayID),
               let anchor = before.desktopIDs.last else { return false }
+        let useMissionControlFallback = !DockAwayDesktopCreationAvailable()
+        if useMissionControlFallback {
+            guard before.desktopIDs.count < MissionControlSpaceAutomation.maxRegularDesktopsPerDisplay else { return false }
+            let shouldRestoreMenu = statusMenuIsOpen
+            settingsMenuPreviousApplication = nil
+            statusItem.menu?.cancelTracking()
+            dockWatcher?.suppressMissionControlAssistants = true
+            desktopCreationInProgress = true
+            refreshDesktopTiles()
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                let created = await Task.detached(priority: .userInitiated) {
+                    MissionControlSpaceAutomation.createDesktop(on: displayID)
+                }.value
+                guard let self, !self.isQuitting else { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                self.dockWatcher?.suppressMissionControlAssistants = false
+                var confirmed = false
+                if created != 0 && !before.orderedSpaceIDs.contains(created) {
+                    for _ in 0..<20 {
+                        if self.dockWatcher?.desktopSelection(on: displayID)?.desktopIDs.contains(created) == true {
+                            confirmed = true
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                    }
+                }
+                self.desktopCreationInProgress = false
+                self.dockWatcher?.refreshStatus()
+                self.updateDockAwayMenuState()
+                if !confirmed {
+                    self.statusItem.menu?.cancelTracking()
+                    let alert = NSAlert()
+                    alert.messageText = "Desktop creation wasn't confirmed"
+                    if created != 0, let actual = self.desktopDisplaySections.first(where: { $0.snapshot.desktopIDs.contains(created) }) {
+                        alert.informativeText = "The new desktop was found on \(actual.name), but its placement on the requested display wasn't confirmed. No second desktop was created. Check Mission Control before trying again."
+                    } else {
+                        alert.informativeText = "A new desktop could not be confirmed on the requested display. No automatic retry was made. Check Mission Control before trying again."
+                    }
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                } else {
+                    if shouldRestoreMenu {
+                        self.pendingRestoredKeyboardSpaceID = created
+                    }
+                    self.restoreMenuAfterDesktopRemoval(shouldRestoreMenu)
+                }
+            }
+            return true
+        }
         desktopCreationInProgress = true
         refreshDesktopTiles()
         DesktopMenuOperation.run(work: {
@@ -10466,8 +10735,13 @@ final class OnboardingPrimaryButton: NSButton {
             buttonCell.showsStateBy = []
         }
         iconView.setAccessibilityLabel("DockAway app icon")
-        iconView.setAccessibilityHelp("Drag DockAway into a permission list in System Settings. Click to play the icon shine animation.")
-        iconView.toolTip = "Drag into System Settings to add DockAway to a permission list."
+        if AccessibilityTrust.usesSystemProtectionOverride {
+            iconView.setAccessibilityHelp("Click to play the icon shine animation.")
+            iconView.toolTip = nil
+        } else {
+            iconView.setAccessibilityHelp("Drag DockAway into a permission list in System Settings. Click to play the icon shine animation.")
+            iconView.toolTip = "Drag into System Settings to add DockAway to a permission list."
+        }
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
         let iconContainer = NSView()
@@ -10489,7 +10763,9 @@ final class OnboardingPrimaryButton: NSButton {
         ])
 
         let introductionLabel = NSTextField(
-            wrappingLabelWithString: "Let’s get DockAway ready. Enable Accessibility first. DockAway will then check whether any additional input access is needed."
+            wrappingLabelWithString: AccessibilityTrust.usesSystemProtectionOverride
+                ? "Let’s get DockAway ready. Allow System & App Protection Override for all apps first, then check input access."
+                : "Let’s get DockAway ready. Enable Accessibility first. DockAway will then check whether any additional input access is needed."
         )
         introductionLabel.font = .systemFont(ofSize: 13)
         introductionLabel.textColor = .labelColor
@@ -11152,6 +11428,8 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func dismissPermissionSetup(preservingPermissionState: Bool = false) {
+        sapoSetupGuidePopover.close()
+        accessibilitySettingsVisitInProgress = false
         separateSpacesPreferenceController.stopObserving()
         permissionSetupTimer?.invalidate()
         permissionSetupTimer = nil
@@ -11337,8 +11615,13 @@ final class OnboardingPrimaryButton: NSButton {
         if accessibilityPermissionMissing && inputMonitoringPermissionMissing {
             title = "DockAway permissions were revoked"
             detail = "Restore DockAway’s access in System Settings. DockAway will resume automatically."
+        } else if accessibilityPermissionMissing && accessibilityPermissionPartiallyGranted {
+            title = "DockAway needs access to all apps"
+            detail = "Allow all apps in System Settings › Privacy & Security › System & App Protection Override. DockAway will resume automatically."
         } else if accessibilityPermissionMissing {
-            title = "Accessibility permission was revoked"
+            title = AccessibilityTrust.usesSystemProtectionOverride
+                ? "System & App Protection Override was revoked"
+                : "Accessibility permission was revoked"
             detail = "Restore DockAway’s access in System Settings. DockAway will resume automatically."
         } else if inputMonitoringPermissionMissing {
             title = "Input Monitoring permission was revoked"
@@ -11921,8 +12204,25 @@ final class OnboardingPrimaryButton: NSButton {
 
     private func renderPermissionSetupState() {
         let snapshot = permissionMonitor.snapshot
+        let accessibilityGranted = snapshot?.accessibilityGranted == true
+        let accessibilityPartiallyGranted = snapshot?.accessibilityPartiallyGranted == true
+        if accessibilityGranted || onboardingCurrentStep != 1 {
+            if accessibilityGranted {
+                accessibilitySettingsVisitInProgress = false
+            }
+            sapoSetupGuidePopover.close()
+        } else if accessibilityPartiallyGranted,
+                  AccessibilityTrust.usesSystemProtectionOverride,
+                  permissionSetupInProgress,
+                  let row = permissionSetupView?.accessibilityRowView {
+            sapoSetupGuidePopover.show(relativeTo: row, mode: .expandToAllApps, userInitiated: false)
+        } else if sapoSetupGuidePopover.isShown {
+            sapoSetupGuidePopover.updateModeIfShown(.addApp)
+        }
         permissionSetupView?.update(
-            accessibilityGranted: snapshot?.accessibilityGranted == true,
+            accessibilityGranted: accessibilityGranted,
+            accessibilityPartiallyGranted: accessibilityPartiallyGranted,
+            accessibilitySettingsOpen: accessibilitySettingsVisitInProgress,
             inputMonitoringGranted: inputMonitoringAccessGranted,
             inputMonitoringRestartPending: inputMonitoringRestartPending,
             inputMonitoringSettingsOpen: inputMonitoringSettingsVisitInProgress,
@@ -11941,6 +12241,7 @@ final class OnboardingPrimaryButton: NSButton {
         let previouslyGranted = !accessibilityPermissionMissing && !inputMonitoringPermissionMissing
         // A failed or timed-out check is unknown, never a cached grant.
         accessibilityPermissionMissing = snapshot?.accessibilityGranted != true
+        accessibilityPermissionPartiallyGranted = snapshot?.accessibilityPartiallyGranted == true
         inputMonitoringPermissionMissing = snapshot?.inputMonitoringGranted != true
         permissionRecovery.observeAuthorization(snapshot)
         if snapshot?.allGranted == false {
@@ -12132,9 +12433,23 @@ final class OnboardingPrimaryButton: NSButton {
         if !permissionContinuePending {
             permissionMonitor.refresh()
         }
-        if let settingsURL = URL(
-            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        ) {
+        if AccessibilityTrust.usesSystemProtectionOverride {
+            accessibilitySettingsVisitInProgress = true
+            renderPermissionSetupState()
+            if AccessibilityTrust.requestAccessForAllApplications() {
+                if !permissionContinuePending {
+                    permissionMonitor.refresh(force: true)
+                }
+                return
+            }
+            if let row = permissionSetupView?.accessibilityRowView {
+                let mode: SapoSetupGuideMode = accessibilityPermissionPartiallyGranted
+                    ? .expandToAllApps
+                    : .addApp
+                sapoSetupGuidePopover.show(relativeTo: row, mode: mode)
+            }
+        }
+        if let settingsURL = AccessibilityTrust.settingsURL {
             NSWorkspace.shared.open(settingsURL)
         }
     }
@@ -12230,6 +12545,7 @@ final class OnboardingPrimaryButton: NSButton {
         guard !quitRestorationCompleted else { return .terminateNow }
         guard !isQuitting else { return .terminateLater }
         isQuitting = true
+        sapoSetupGuidePopover.close()
         dockWatcher?.stop()
         multitouch.stop()
         permissionMonitor.stop()

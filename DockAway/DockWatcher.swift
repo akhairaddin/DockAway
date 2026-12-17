@@ -419,6 +419,22 @@ final class DockWatcher {
     private var missionControlNeedsBootstrap = true
     private var missionControlFallbackRequested = false
     private var missionControlIsActive = false
+    /// Temporarily pauses Mission Control Auto-Expand, Instant Close Buttons,
+    /// and Window Close overlays while DockAway automates a Mission Control
+    /// desktop operation so our own assistants never fight the automation.
+    var suppressMissionControlAssistants = false {
+        didSet {
+            guard suppressMissionControlAssistants != oldValue else { return }
+            if suppressMissionControlAssistants {
+                missionControlAutoExpand.cancel()
+                missionControlDesktopCloseButtons.stop()
+                missionControlWindowClose.stop()
+            } else if isRunning && missionControlIsActive {
+                missionControlWindowClose.setActive(true)
+                missionControlDesktopCloseButtons.setActive(true)
+            }
+        }
+    }
     var isMissionControlActive: Bool {
         missionControlIsActive
     }
@@ -658,7 +674,7 @@ final class DockWatcher {
         let timer = Timer(timeInterval: safetyInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             guard (NSApp.delegate as? AppDelegate)?.isQuitting != true else { return }
-            guard AXIsProcessTrusted() else {
+            guard AccessibilityTrust.isTrustedForAllApplications() else {
                 (NSApp.delegate as? AppDelegate)?.accessibilityPermissionWasRevoked()
                 return
             }
@@ -816,7 +832,7 @@ final class DockWatcher {
     // MARK: - Accessibility Window Events
 
     private func installAccessibilityObserversForRunningApplications() {
-        guard AXIsProcessTrusted() else { return }
+        guard AccessibilityTrust.isTrustedForAllApplications() else { return }
 
         // Eagerly attach normal applications. Existing accessory apps attach
         // only if they later activate or otherwise produce an app lifecycle event,
@@ -837,7 +853,7 @@ final class DockWatcher {
         let processIdentifier = application.processIdentifier
         guard
             isRunning,
-            AXIsProcessTrusted(),
+            AccessibilityTrust.isTrustedForAllApplications(),
             processIdentifier > 0,
             processIdentifier != getpid(),
             !application.isTerminated,
@@ -1274,7 +1290,7 @@ final class DockWatcher {
     // first-level group whose stable identifier is `mc` while the overview is
     // visible. Dock also emits selected-children changes on entry and exit.
     private func installDockAccessibilityObserver() {
-        guard isRunning, AXIsProcessTrusted() else { return }
+        guard isRunning, AccessibilityTrust.isTrustedForAllApplications() else { return }
         guard let dockApplication = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.apple.dock"
         ).first else {
@@ -1565,8 +1581,10 @@ final class DockWatcher {
     }
 
     private func scheduleMissionControlExpansion() {
+        guard !suppressMissionControlAssistants else { return }
         missionControlAutoExpand.entered { [weak self] in
             self?.isRunning == true && self?.missionControlIsActive == true
+                && self?.suppressMissionControlAssistants == false
                 && (self?.missionControlTrackpadContacts ?? 0) < 3
         }
     }
@@ -1575,9 +1593,10 @@ final class DockWatcher {
         guard missionControlIsActive != isActive else { return }
 
         missionControlIsActive = isActive
-        missionControlWindowClose.setActive(isActive)
-        missionControlDesktopCloseButtons.setActive(isActive)
-        if isActive && missionControlTrackpadContacts < 3 {
+        let enableAssistants = isActive && !suppressMissionControlAssistants
+        missionControlWindowClose.setActive(enableAssistants)
+        missionControlDesktopCloseButtons.setActive(enableAssistants)
+        if enableAssistants && missionControlTrackpadContacts < 3 {
             scheduleMissionControlExpansion()
         } else {
             missionControlAutoExpand.cancel()
@@ -1618,7 +1637,9 @@ final class DockWatcher {
 
     func refreshMissionControlClosePreference() {
         missionControlWindowClose.stop()
-        if isRunning && missionControlIsActive { missionControlWindowClose.setActive(true) }
+        if isRunning && missionControlIsActive && !suppressMissionControlAssistants {
+            missionControlWindowClose.setActive(true)
+        }
     }
 
     func reloadMissionControlKeyboardShortcuts() {

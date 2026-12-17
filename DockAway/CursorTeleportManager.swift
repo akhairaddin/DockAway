@@ -1,6 +1,7 @@
 import Cocoa
 import CoreGraphics
 import ApplicationServices
+import Darwin
 
 enum CursorTeleportPreference {
     static let appActivationPreferenceKey = "TeleportCursorToActiveAppDisplay"
@@ -476,9 +477,16 @@ final class CursorTeleportManager {
             }
         }
 
-        // 3. Last-resort fallback: All windows (including newly created / settling windows)
+        // 3. Last-resort fallback: All ordered-in windows (including windows on
+        // another Space whose transition is starting). Exclude unordered-in
+        // windows so Chrome's phantom spaceless helper windows never mask a
+        // real window on another display.
         if let allWindows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            let windows = findOnScreenWindowRects(in: allWindows, forPID: pid)
+            let windows = findOnScreenWindowRects(
+                in: allWindows,
+                forPID: pid,
+                isWindowOrderedIn: Self.isWindowOrderedIn
+            )
             if let cursorDisplay,
                let localWindow = windows.first(where: { Self.display(for: $0, in: activeDisplays) == cursorDisplay }) {
                 return localWindow
@@ -489,12 +497,48 @@ final class CursorTeleportManager {
         return nil
     }
 
+    private nonisolated final class SkyLightWindowOrderReader: @unchecked Sendable {
+        typealias MainConnectionFn = @convention(c) () -> Int32
+        typealias WindowIsOrderedInFn = @convention(c) (Int32, UInt32, UnsafeMutablePointer<Bool>) -> Int32
+
+        static let shared = SkyLightWindowOrderReader()
+        let mainConnection: MainConnectionFn?
+        let windowIsOrderedIn: WindowIsOrderedInFn?
+
+        private init() {
+            guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL),
+                  let mainSym = dlsym(handle, "SLSMainConnectionID"),
+                  let ordSym = dlsym(handle, "SLSWindowIsOrderedIn") else {
+                mainConnection = nil
+                windowIsOrderedIn = nil
+                return
+            }
+            mainConnection = unsafeBitCast(mainSym, to: MainConnectionFn.self)
+            windowIsOrderedIn = unsafeBitCast(ordSym, to: WindowIsOrderedInFn.self)
+        }
+    }
+
+    nonisolated static func isWindowOrderedIn(_ windowID: CGWindowID) -> Bool {
+        guard windowID != 0,
+              let mainConnection = SkyLightWindowOrderReader.shared.mainConnection,
+              let windowIsOrderedIn = SkyLightWindowOrderReader.shared.windowIsOrderedIn else {
+            return true
+        }
+        var orderedIn = false
+        guard windowIsOrderedIn(mainConnection(), windowID, &orderedIn) == 0 else { return true }
+        return orderedIn
+    }
+
     private static func axWindowBounds(_ windowElement: AXUIElement) -> CGRect? {
         guard windowElement.bool(kAXMinimizedAttribute) != true else { return nil }
         return windowElement.frame
     }
 
-    private static func findOnScreenWindowRects(in windowList: [[String: Any]], forPID pid: pid_t) -> [CGRect] {
+    static func findOnScreenWindowRects(
+        in windowList: [[String: Any]],
+        forPID pid: pid_t,
+        isWindowOrderedIn: ((CGWindowID) -> Bool)? = nil
+    ) -> [CGRect] {
         var rects = [CGRect]()
         for w in windowList {
             guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
@@ -506,6 +550,11 @@ final class CursorTeleportManager {
                   let width = b["Width"] as? CGFloat,
                   let height = b["Height"] as? CGFloat,
                   width >= 100, height >= 100 else {
+                continue
+            }
+            if let isWindowOrderedIn,
+               let wid = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+               !isWindowOrderedIn(wid) {
                 continue
             }
             rects.append(CGRect(x: x, y: y, width: width, height: height))

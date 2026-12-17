@@ -27,8 +27,18 @@ enum WallpaperAccessExplanation {
         return "\(app) saves the wallpapers it sets in its own private folder. macOS keeps other apps out of that folder, so DockAway can't read your current wallpaper."
     }
 
+    /// True on macOS 27.3+, where Full Disk Access allows scoping access to
+    /// specific folders instead of granting access to the entire drive.
+    nonisolated static var macOSSupportsGranularFullDiskAccess: Bool {
+        if #available(macOS 27.3, *) { return true }
+        return false
+    }
+
     /// Why DockAway needs it, what it does with it, and how to allow it.
-    static func sections(for blocked: MenuBarBlackoutBlockedWallpaper) -> [(heading: String, body: String)] {
+    static func sections(
+        for blocked: MenuBarBlackoutBlockedWallpaper,
+        supportsGranularFullDiskAccess: Bool = macOSSupportsGranularFullDiskAccess
+    ) -> [(heading: String, body: String)] {
         let why = ("Why DockAway Needs It",
                    "macOS picks the menu bar's text color from the top of your wallpaper. To keep the text white over the black, DockAway briefly uses a copy of your wallpaper with a black band at the top. Without reading your wallpaper, it can't make that copy, so on a light wallpaper the menu bar stays as it is rather than hide black text on black.")
         if let location = blocked.askingLocation, !blocked.isInAppFolder {
@@ -47,12 +57,19 @@ enum WallpaperAccessExplanation {
         let stillWorks = blocked.isInAppFolder
             ? "The black menu bar keeps working with wallpapers that aren't in an app's private folder."
             : "The black menu bar keeps working with wallpapers DockAway can read."
+        let whatItDoes: String
+        let howToAllow: String
+        if supportsGranularFullDiskAccess {
+            whatItDoes = "Full Disk Access lets you allow DockAway to read just the folder where your wallpaper is saved, or broader access if you prefer.\n• DockAway uses it only to read the wallpaper macOS says is on your desktop.\n• Its copy stays on your Mac, in DockAway's own folder, and your wallpaper comes back as soon as no window fills the screen.\n• DockAway never uploads your files. It only goes online to check for updates."
+            howToAllow = "Click Open Full Disk Access, open Full Disk Access in Privacy & Security, and allow DockAway for the wallpaper folder (or choose DockAway if it isn't listed yet). macOS may ask to reopen DockAway afterward.\n\nYou can turn it off again whenever you like. \(stillWorks)"
+        } else {
+            whatItDoes = "Full Disk Access is broad: it lets an app read files anywhere on your Mac, and macOS has no narrower setting for another app's folder.\n• DockAway asks for it only to read the wallpaper macOS says is on your desktop.\n• Its copy stays on your Mac, in DockAway's own folder, and your wallpaper comes back as soon as no window fills the screen.\n• DockAway never uploads your files. It only goes online to check for updates."
+            howToAllow = "Click Open Full Disk Access and turn on DockAway. If it isn't in the list, click + and choose DockAway. macOS may ask to reopen DockAway afterward.\n\nYou can turn it off again whenever you like. \(stillWorks)"
+        }
         return [
             why,
-            ("What DockAway Does With It",
-             "Full Disk Access is broad: it lets an app read files anywhere on your Mac, and macOS has no narrower setting for another app's folder.\n• DockAway asks for it only to read the wallpaper macOS says is on your desktop.\n• Its copy stays on your Mac, in DockAway's own folder, and your wallpaper comes back as soon as no window fills the screen.\n• DockAway never uploads your files. It only goes online to check for updates."),
-            ("How to Allow It",
-             "Click Open Full Disk Access and turn on DockAway. If it isn't in the list, click + and choose DockAway. macOS may ask to reopen DockAway afterward.\n\nYou can turn it off again whenever you like. \(stillWorks)")
+            ("What DockAway Does With It", whatItDoes),
+            ("How to Allow It", howToAllow)
         ]
     }
 
