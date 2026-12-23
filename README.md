@@ -17,10 +17,10 @@
 <p align="center">A native macOS menu-bar app that manages your desktops and keeps the Dock out of the way.</p>
 
 > [!IMPORTANT]
-> **macOS 27.3+ Notice:** Starting with macOS 27.3, Apple locked down background desktop (Space) controls for third-party apps. **DockAway 2.1.9** introduces native Mission Control shortcut and Accessibility workarounds so everything keeps working on macOS 27.3+ without asking you to weaken macOS security, though not quite as seamlessly as before:
+> **macOS 27.3+ Notice:** Starting with macOS 27.3, Apple locked down background desktop (Space) controls for third-party apps. **DockAway 2.1.9** introduced native Mission Control workarounds so everything keeps working without weakening macOS security, and **DockAway 2.2** *will* restore instant, zero-swipe desktop switching on macOS 27.3+ (bringing back virtually full desktop switching speed alongside a few remaining Apple-imposed limits):
+> - **Desktop switching** in **DockAway 2.2** snaps directly between desktops without the slow swiping animation (with automatic fallback to Mission Control shortcuts if trackpad Space swiping is disabled).
 > - **Adding, closing, and drag-reordering desktops** briefly flash Mission Control instead of happening silently in the background (closing full-screen app Spaces stays silent).
-> - **Desktop creation** follows Mission Control's built-in **16 regular desktops per display** limit (laid out in a 4 × 4 grid).
-> - **Desktop switching** uses native Mission Control keyboard shortcuts (enable *Switch to Desktop 1…16* in System Settings for 1-step switching) instead of instant silent jumps.
+> - **Desktop creation** follows Mission Control's built-in **16 regular desktops per display** limit (laid out in a 4 × 4 grid, with `+` sharing row 1 when you have 4 desktops).
 > - **Open Web Apps & Finder on Active Desktop** still centers windows on your active display, but can no longer move existing windows across desktops in the background.
 >
 > **macOS 14–27.2 is unaffected** and keeps the original silent, instant experience.
