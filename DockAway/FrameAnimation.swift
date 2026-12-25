@@ -7,6 +7,13 @@ nonisolated func easeInOutCubic(_ progress: Double) -> Double {
     return t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
 }
 
+/// Sine ease-out over 0...1: starts responding immediately and glides smoothly
+/// to rest without the front-loaded pop of steeper cubic curves.
+nonisolated func easeOutSine(_ progress: Double) -> Double {
+    let t = min(1, max(0, progress))
+    return sin(t * .pi / 2)
+}
+
 /// Cubic ease-out over 0...1: quick to start, settling gently. Core
 /// Animation's matching timing is `easeOutCubicTiming`.
 nonisolated func easeOutCubic(_ progress: Double) -> Double {

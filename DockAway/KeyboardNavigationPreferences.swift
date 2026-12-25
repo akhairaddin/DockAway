@@ -226,6 +226,16 @@ struct KeyboardNavigationSettings: Codable, Equatable {
         }
         return keys
     }
+
+    var directionalKeyCodes: Set<Int64> {
+        var keys: Set<Int64> = []
+        let raw = (KeyboardNavigationPreferences.isRightHandEnabled ? [rightUp, rightDown, rightLeft, rightRight] : [])
+            + (KeyboardNavigationPreferences.isLeftHandEnabled ? [leftUp, leftDown, leftLeft, leftRight] : [])
+        for k in raw where k != KeyboardNavigationPreferences.unboundKeyCode {
+            keys.insert(Int64(k))
+        }
+        return keys
+    }
 }
 
 final class KeyboardNavigationPreferences {

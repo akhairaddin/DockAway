@@ -5,6 +5,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <AppKit/AppKit.h>
 #include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <math.h>
 
 // Declarations only. Resolve the private implementation dynamically so an OS
 // without this operation can still launch DockAway normally.
@@ -531,6 +533,152 @@ BOOL DockAwayJumpToDesktop(uint64_t spaceID, uint64_t expectedCurrentID) {
             }
             return NO;
         } @catch (NSException *exception) { return NO; }
+    }
+}
+
+typedef struct {
+    BOOL loaded;
+    CFTypeRef (*createDockSwipeEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, double, double, double, uint32_t);
+    CFTypeRef (*createVelocityEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+    void (*appendEvent)(CFTypeRef, CFTypeRef, uint32_t);
+    void (*setPhase)(CFTypeRef, uint32_t);
+    CFDataRef (*createData)(CFAllocatorRef, CFTypeRef);
+} DockAwayIOKitSwipeFunctions;
+
+static const DockAwayIOKitSwipeFunctions *DockAwayIOKitSwipe(void) {
+    static DockAwayIOKitSwipeFunctions functions;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *lib = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) return;
+        functions.createDockSwipeEvent = dlsym(lib, "IOHIDEventCreateDockSwipeEvent");
+        functions.createVelocityEvent = dlsym(lib, "IOHIDEventCreateVelocityEvent");
+        functions.appendEvent = dlsym(lib, "IOHIDEventAppendEvent");
+        functions.setPhase = dlsym(lib, "IOHIDEventSetPhase");
+        functions.createData = dlsym(lib, "IOHIDEventCreateData");
+        functions.loaded = functions.createDockSwipeEvent
+            && functions.createVelocityEvent
+            && functions.appendEvent
+            && functions.setPhase
+            && functions.createData;
+    });
+    return &functions;
+}
+
+static BOOL DockAwayTrackpadSwipePrefEnabled(CFStringRef key, CFStringRef applicationID) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(key, applicationID);
+    if (!value) return NO;
+    BOOL enabled = CFGetTypeID(value) == CFNumberGetTypeID()
+        && [(__bridge NSNumber *)value integerValue] == 2;
+    CFRelease(value);
+    return enabled;
+}
+
+BOOL DockAwayInstantSwipeGestureAvailable(void) {
+    @autoreleasepool {
+        if (!DockAwayAXIsTrustedForAllApplications()) return NO;
+        if (!DockAwayIOKitSwipe()->loaded) return NO;
+        return DockAwayTrackpadSwipePrefEnabled(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), CFSTR("com.apple.AppleMultitouchTrackpad"))
+            || DockAwayTrackpadSwipePrefEnabled(CFSTR("TrackpadFourFingerHorizSwipeGesture"), CFSTR("com.apple.AppleMultitouchTrackpad"))
+            || DockAwayTrackpadSwipePrefEnabled(CFSTR("TrackpadThreeFingerHorizSwipeGesture"), CFSTR("com.apple.driver.AppleBluetoothMultitouch.trackpad"))
+            || DockAwayTrackpadSwipePrefEnabled(CFSTR("TrackpadFourFingerHorizSwipeGesture"), CFSTR("com.apple.driver.AppleBluetoothMultitouch.trackpad"))
+            || DockAwayTrackpadSwipePrefEnabled(CFSTR("com.apple.trackpad.threeFingerHorizSwipeGesture"), kCFPreferencesAnyApplication)
+            || DockAwayTrackpadSwipePrefEnabled(CFSTR("com.apple.trackpad.fourFingerHorizSwipeGesture"), kCFPreferencesAnyApplication);
+    }
+}
+
+NSData * _Nullable DockAwayBuildInstantSwipeEventData(uint32_t phase, double progress, double velocity, BOOL moveRight, int64_t eventTag) {
+    @autoreleasepool {
+        const DockAwayIOKitSwipeFunctions *io = DockAwayIOKitSwipe();
+        if (!io->loaded) return nil;
+
+        const double sign = moveRight ? -1.0 : 1.0;
+        const double signedProgress = sign * fabs(progress);
+        const double signedVelocity = sign * fabs(velocity);
+        const uint64_t timestamp = mach_absolute_time();
+
+        CFTypeRef hid = io->createDockSwipeEvent(kCFAllocatorDefault, timestamp, 1, 1, signedProgress, 0.0, 0.0, 0);
+        if (!hid) return nil;
+        io->setPhase(hid, phase);
+        if (phase == 4 && velocity != 0.0) {
+            CFTypeRef vel = io->createVelocityEvent(kCFAllocatorDefault, timestamp, signedVelocity, 0.0, 0.0, 0);
+            if (vel) {
+                io->appendEvent(hid, vel, 0);
+                CFRelease(vel);
+            }
+        }
+        CFDataRef hidData = io->createData(kCFAllocatorDefault, hid);
+        CFRelease(hid);
+        if (!hidData) return nil;
+
+        const CFIndex hidLen = CFDataGetLength(hidData);
+        if (hidLen <= 0 || hidLen > UINT16_MAX) {
+            CFRelease(hidData);
+            return nil;
+        }
+
+        CGEventRef base = CGEventCreate(NULL);
+        if (!base) {
+            CFRelease(hidData);
+            return nil;
+        }
+        CGEventSetType(base, (CGEventType)30);
+        CGEventSetIntegerValueField(base, kCGEventSourceUserData, eventTag);
+        CGEventSetIntegerValueField(base, (CGEventField)55, 30);
+        CGEventSetIntegerValueField(base, (CGEventField)110, 23);
+        CGEventSetIntegerValueField(base, (CGEventField)123, 1);
+        CGEventSetDoubleValueField(base, (CGEventField)124, signedProgress);
+        CGEventSetDoubleValueField(base, (CGEventField)129, signedVelocity);
+        CGEventSetIntegerValueField(base, (CGEventField)132, phase);
+
+        CFDataRef baseData = CGEventCreateData(NULL, base);
+        CFRelease(base);
+        if (!baseData) {
+            CFRelease(hidData);
+            return nil;
+        }
+
+        NSMutableData *combined = [NSMutableData dataWithCapacity:(NSUInteger)(CFDataGetLength(baseData) + 4 + hidLen)];
+        [combined appendData:(__bridge NSData *)baseData];
+        CFRelease(baseData);
+
+        uint16_t beLen = CFSwapInt16HostToBig((uint16_t)hidLen);
+        uint16_t beTag = CFSwapInt16HostToBig((uint16_t)4205);
+        [combined appendBytes:&beLen length:2];
+        [combined appendBytes:&beTag length:2];
+        [combined appendData:(__bridge NSData *)hidData];
+        CFRelease(hidData);
+        return [combined copy];
+    }
+}
+
+BOOL DockAwayPostInstantSpaceSwipe(BOOL moveRight, int64_t eventTag) {
+    @autoreleasepool {
+        if (!DockAwayInstantSwipeGestureAvailable()) return NO;
+        // 2-event Began(0) -> Ended(+-1.0, +-9999) back-to-back with no Changed(0.5)
+        // event or inter-phase sleep prevents WindowServer from rendering a split-screen
+        // mid-slide frame during multi-hop switches (verified on macOS 27.3.1).
+        NSData *beganData = DockAwayBuildInstantSwipeEventData(1, 0.0, 0.0, moveRight, eventTag);
+        NSData *endedData = DockAwayBuildInstantSwipeEventData(4, 1.0, 9999.0, moveRight, eventTag);
+        if (!beganData || !endedData) return NO;
+
+        CGEventRef began = CGEventCreateFromData(NULL, (__bridge CFDataRef)beganData);
+        CGEventRef ended = CGEventCreateFromData(NULL, (__bridge CFDataRef)endedData);
+        if (!began || !ended) {
+            if (began) CFRelease(began);
+            if (ended) CFRelease(ended);
+            return NO;
+        }
+
+        CGEventSetIntegerValueField(began, kCGEventSourceUserData, eventTag);
+        CGEventSetIntegerValueField(ended, kCGEventSourceUserData, eventTag);
+
+        CGEventPost(kCGSessionEventTap, began);
+        CGEventPost(kCGSessionEventTap, ended);
+
+        CFRelease(began);
+        CFRelease(ended);
+        return YES;
     }
 }
 

@@ -272,7 +272,7 @@ final class DesktopSwitcher {
     /// The last switch that reported how it ended. Any other that ends was
     /// cancelled, and reports that instead.
     private var reportedSwitchID: UInt64?
-    private static let eventTag: Int64 = 0x4441575350414345
+    nonisolated static let eventTag: Int64 = 0x4441575350414345
     var isSwitching: Bool { task != nil }
 
     func cancel() { task?.cancel() }
@@ -294,6 +294,7 @@ final class DesktopSwitcher {
         canUseDirectDesktopShortcut: Bool = false,
         snapshot: @escaping () -> DesktopSelectionSnapshot?,
         teleport: @escaping (UInt64, UInt64) async -> Bool = { _, _ in false },
+        instantSwipe: ((Bool) async -> Bool)? = nil,
         missionControlFallback: ((UInt64) async -> Bool)? = nil,
         completion: @escaping (DesktopSwitchOutcome) -> Void
     ) {
@@ -313,7 +314,7 @@ final class DesktopSwitcher {
             }
             // The native menu must finish tracking before posting a shortcut.
             let usesDirectTeleport = allowDirectJump && (forceDirectJump || initial.needsDirectJump(to: target))
-            let sleepTime: UInt64 = usesDirectTeleport ? 20_000_000 : 150_000_000
+            let sleepTime: UInt64 = usesDirectTeleport ? 20_000_000 : (instantSwipe != nil ? 40_000_000 : 150_000_000)
             try? await Task.sleep(nanoseconds: sleepTime)
             guard !Task.isCancelled else { return }
             let inputMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
@@ -374,6 +375,65 @@ final class DesktopSwitcher {
                 }
                 self.finishSwitching(id: currentSwitchID, with: "The direct desktop switch wasn't confirmed. No intermediate swipes were sent.", completion: completion)
                 return
+            }
+            // On macOS 27.3+, prefer the synthetic high-velocity DockControl
+            // gesture (~1-frame snap per step) when available. If any hop fails
+            // to post or confirm quickly, fall through to native shortcuts or
+            // Mission Control fallback starting from the live Space.
+            if !allowDirectJump,
+               let instantSwipe,
+               Self.pointerIsOnDisplay(initial.displayID),
+               NSEvent.pressedMouseButtons == 0,
+               DesktopNavigationInput.hardwareModifiers.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty {
+                for _ in 0..<initial.orderedSpaceIDs.count {
+                    guard !Task.isCancelled else { return }
+                    guard let live = snapshot(), live.displayID == initial.displayID,
+                          live.orderedSpaceIDs == initial.orderedSpaceIDs else {
+                        self.finishSwitching(id: currentSwitchID, with: "The desktop layout changed. Open the menu and try again.", completion: completion)
+                        return
+                    }
+                    if live.currentID == target {
+                        self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                        return
+                    }
+                    guard let next = live.nextSpace(toward: target) else {
+                        self.finishSwitching(id: currentSwitchID, with: "The selected desktop is no longer available.", completion: completion)
+                        return
+                    }
+                    guard Self.pointerIsOnDisplay(initial.displayID),
+                          NSEvent.pressedMouseButtons == 0,
+                          DesktopNavigationInput.hardwareModifiers.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty else {
+                        break
+                    }
+                    guard await instantSwipe(next.right) else { break }
+                    var arrived = false
+                    // Poll tightly (4 ms) so intermediate Spaces clear immediately,
+                    // with an 8 ms inter-hop settle verified stall-free on 27.3.1.
+                    for _ in 0..<60 {
+                        try? await Task.sleep(nanoseconds: 4_000_000)
+                        guard !Task.isCancelled else { return }
+                        guard let observed = snapshot(),
+                              observed.displayID == initial.displayID,
+                              observed.orderedSpaceIDs == initial.orderedSpaceIDs else {
+                            self.finishSwitching(id: currentSwitchID, with: "The desktop layout changed. Open the menu and try again.", completion: completion)
+                            return
+                        }
+                        if observed.currentID == target {
+                            self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                            return
+                        }
+                        if observed.currentID == next.id {
+                            arrived = true
+                            break
+                        }
+                    }
+                    guard arrived else { break }
+                    try? await Task.sleep(nanoseconds: 8_000_000)
+                }
+                if !Task.isCancelled, snapshot()?.currentID == target {
+                    self.finishSwitching(id: currentSwitchID, with: nil, completion: completion)
+                    return
+                }
             }
             // When bridged jumps are unavailable (macOS 27.3+), use macOS's
             // direct "Switch to Desktop N" shortcut if enabled on a single display.
@@ -1086,14 +1146,24 @@ final class DesktopTileButton: NSButton {
         !interactionBlocked && super.isAccessibilityEnabled()
     }
 
+    private var suppressNextFocusAnimation = false
+
     var isKeyboardFocused = false {
         didSet {
+            let animated = !suppressNextFocusAnimation
+            suppressNextFocusAnimation = false
             if oldValue != isKeyboardFocused {
-                applyFocusScale(animated: true)
+                applyFocusScale(animated: animated)
                 (superview as? DesktopTilesView)?.updateFocusForTile(self, focused: isKeyboardFocused)
                 needsDisplay = true
             }
         }
+    }
+
+    func setKeyboardFocused(_ focused: Bool, animated: Bool) {
+        suppressNextFocusAnimation = !animated
+        isKeyboardFocused = focused
+        suppressNextFocusAnimation = false
     }
     var belongsToActiveDisplay = true
     var representsFullscreenSpace = false {
@@ -1131,7 +1201,7 @@ final class DesktopTileButton: NSButton {
     }
     var hoverStateChanged: ((Bool) -> Void)?
     var showsDesktopOutline: Bool {
-        isTileHovered || isDropTarget || state == .on || (representsFullscreenSpace && showsFullscreenOutline)
+        isTileHovered || isDropTarget || (representsFullscreenSpace && showsFullscreenOutline)
     }
     private weak var glassOutline: NSView?
     private let focusGlowLayer = CAShapeLayer()
@@ -1412,7 +1482,6 @@ final class DesktopTileButton: NSButton {
         }
         if #available(macOS 26.0, *), let glass = glassOutline as? DesktopGlassOutlineView {
             let persistentFullscreen = representsFullscreenSpace && showsFullscreenOutline
-            let isActiveTile = state == .on || persistentFullscreen || isDropTarget
             if isKeyboardFocused {
                 glass.tintColor = NSColor.controlAccentColor
                 glass.outlineWidth = 2.25
@@ -1424,9 +1493,7 @@ final class DesktopTileButton: NSButton {
                 } else {
                     glass.tintColor = .systemBlue
                 }
-                // The current desktop's outline is as thin as an idle one's;
-                // its color sets it apart. A drop target stays bold.
-                glass.outlineWidth = isDropTarget ? 2.75 : (isActiveTile ? 1.5 : 2.0)
+                glass.outlineWidth = isDropTarget ? 2.75 : (persistentFullscreen && !isTileHovered ? 1.5 : 2.0)
             } else {
                 glass.tintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.32)
                 glass.outlineWidth = 1.5
@@ -1446,12 +1513,12 @@ final class DesktopTileButton: NSButton {
             return
         }
         let persistentFullscreen = representsFullscreenSpace && showsFullscreenOutline
-        let isActiveTile = state == .on || persistentFullscreen || isDropTarget
+        let isEmphasizedOutline = persistentFullscreen || isDropTarget
 
         // Outline color policy: Keep outlines independent from DockAway blue.
         // - Green for fullscreen spaces
-        // - White for active/hovered desktops on secondary monitors
-        // - Blue for active desktops, drop targets, and hover on active display
+        // - White for hovered/target desktops on secondary monitors
+        // - Blue for drop targets and hover on active display
         let outlineColor: NSColor
         if persistentFullscreen || (contentTintColor == .systemGreen) {
             outlineColor = .systemGreen
@@ -1461,10 +1528,10 @@ final class DesktopTileButton: NSButton {
             outlineColor = .systemBlue
         }
 
-        let alpha: CGFloat = (isActiveTile || !belongsToActiveDisplay) ? 1.0 : 0.8
+        let alpha: CGFloat = (isEmphasizedOutline || !belongsToActiveDisplay) ? 1.0 : 0.8
         let strokeColor = outlineColor.withAlphaComponent(alpha)
 
-        if isActiveTile {
+        if isEmphasizedOutline {
             let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let activeLineWidth: CGFloat = 2.25
             // Expand outward rather than inward so interior icon padding remains spacious.
@@ -1518,15 +1585,40 @@ final class DesktopAddButton: NSButton {
         !interactionBlocked && super.isAccessibilityEnabled()
     }
 
+    var addToolTip: String? {
+        didSet { applyToolTip() }
+    }
+
+    var hidesToolTip = false {
+        didSet { applyToolTip() }
+    }
+
+    private func applyToolTip() {
+        let shown = hidesToolTip ? nil : addToolTip
+        if toolTip != shown { toolTip = shown }
+    }
+
+    private var suppressNextFocusAnimation = false
+
     var isKeyboardFocused = false {
         didSet {
+            let animated = !suppressNextFocusAnimation
+            suppressNextFocusAnimation = false
             if oldValue != isKeyboardFocused {
-                applyHover(animated: true)
+                applyHover(animated: animated)
                 needsDisplay = true
             }
         }
     }
+
+    func setKeyboardFocused(_ focused: Bool, animated: Bool) {
+        suppressNextFocusAnimation = !animated
+        isKeyboardFocused = focused
+        suppressNextFocusAnimation = false
+    }
     private(set) var isAddButtonHovered = false
+    var onHoverChanged: ((Bool) -> Void)?
+    var shouldAllowMouseHover: (() -> Bool)?
     private var hoverTrackingArea: NSTrackingArea?
     private weak var glassOutline: NSView?
     private let focusGlowLayer = CAShapeLayer()
@@ -1618,6 +1710,7 @@ final class DesktopAddButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         guard isEnabled && !isHidden else { return }
+        guard shouldAllowMouseHover?() ?? true else { return }
         setHovered(true, animated: true)
     }
 
@@ -1631,6 +1724,7 @@ final class DesktopAddButton: NSButton {
         applyHover(animated: animated)
         // The outline's color is drawn, so it needs a redraw to follow.
         needsDisplay = true
+        onHoverChanged?(hovered)
     }
 
     private func applyHover(animated: Bool) {
@@ -1742,35 +1836,150 @@ final class DesktopDisplaySectionsView: NSView {
         let target: NavigationTarget
         let view: NSView
         let frame: NSRect
-        let setFocused: (Bool) -> Void
+        let setFocused: (Bool, Bool) -> Void
         let isCurrent: Bool
     }
 
+    static let pointerUnlockDistance: CGFloat = 6
     private var keyboardTarget: NavigationTarget?
+    private var baseKeyboardTarget: NavigationTarget?
+    private var hoveredTargetByRow: [CGDirectDisplayID: NavigationTarget] = [:]
+    private var keyboardLockedPointerLocation: NSPoint?
+    private var sectionHoverArea: NSTrackingArea?
     private var keyboardSpaceIndex: Int?
     private var pendingClosureFocus: (removed: UInt64, successor: UInt64)?
     var currentKeyboardSpaceID: UInt64? { keyboardTarget?.spaceID }
     var currentKeyboardTarget: NavigationTarget? { keyboardTarget }
 
+    private func setKeyboardToolTipsHidden(_ hidden: Bool) {
+        rows.forEach { row in
+            row.tiles.setToolTipsHiddenForKeyboard(hidden)
+            row.label.toolTip = hidden ? nil : row.label.stringValue
+        }
+    }
+
+    /// Immediately orders out any visible AppKit tooltip and cancels pending
+    /// tooltip delay timers so parked pointers cannot pop up stale tooltips
+    /// during keyboard navigation.
+    static func dismissActiveToolTip() {
+        typealias ManagerGetter = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+        typealias VoidCall = @convention(c) (AnyObject, Selector) -> Void
+        guard let managerClass = NSClassFromString("NSToolTipManager") else { return }
+        let sharedSelector = NSSelectorFromString("sharedToolTipManager")
+        guard let metaClass = object_getClass(managerClass),
+              let sharedMethod = class_getMethodImplementation(metaClass, sharedSelector) else { return }
+        guard let manager = unsafeBitCast(sharedMethod, to: ManagerGetter.self)(managerClass, sharedSelector)?
+            .takeUnretainedValue() else { return }
+        let abortSelector = NSSelectorFromString("abortToolTip")
+        guard manager.responds(to: abortSelector),
+              let cls = object_getClass(manager),
+              let abortMethod = class_getMethodImplementation(cls, abortSelector) else { return }
+        unsafeBitCast(abortMethod, to: VoidCall.self)(manager, abortSelector)
+    }
+
+    func lockPointerForKeyboardNavigation(at screenPoint: NSPoint = NSEvent.mouseLocation) {
+        keyboardLockedPointerLocation = screenPoint
+        setKeyboardToolTipsHidden(true)
+        Self.dismissActiveToolTip()
+        hoveredTargetByRow.removeAll()
+        rows.forEach { $0.tiles.clearHoverForKeyboardNavigation() }
+    }
+
+    func unlockPointerHover() {
+        keyboardLockedPointerLocation = nil
+        setKeyboardToolTipsHidden(false)
+    }
+
+    /// Returns true if mouse hover may take over focus. While keyboard
+    /// navigation owns focus, layout/animation passes never steal focus and
+    /// pointer events stay ignored until the pointer moves at least
+    /// `pointerUnlockDistance` pt from where it sat when a key was pressed.
+    func allowPointerHover(atScreenPoint screenPoint: NSPoint = NSEvent.mouseLocation,
+                           fromUserPointerEvent: Bool) -> Bool {
+        guard let locked = keyboardLockedPointerLocation else { return true }
+        guard fromUserPointerEvent else { return false }
+        guard hypot(screenPoint.x - locked.x, screenPoint.y - locked.y) >= Self.pointerUnlockDistance else {
+            return false
+        }
+        unlockPointerHover()
+        return true
+    }
+
     func endKeyboardNavigation() {
         pendingClosureFocus = nil
+        keyboardLockedPointerLocation = nil
+        setKeyboardToolTipsHidden(false)
+        hoveredTargetByRow.removeAll()
+        baseKeyboardTarget = nil
         keyboardTarget = nil
         keyboardSpaceIndex = nil
         rows.forEach { row in
-            row.tiles.navigationTiles.forEach { $0.button.isKeyboardFocused = false }
-            row.tiles.addNavigationButton?.isKeyboardFocused = false
+            row.tiles.resetReportedHoverTarget()
+            row.tiles.navigationTiles.forEach { $0.button.setKeyboardFocused(false, animated: false) }
+            row.tiles.addNavigationButton?.setKeyboardFocused(false, animated: false)
             row.tiles.clearKeyboardFocusSelection()
         }
     }
 
+    func focusCurrentDesktop(animated: Bool = false) {
+        pendingClosureFocus = nil
+        keyboardLockedPointerLocation = nil
+        setKeyboardToolTipsHidden(false)
+        hoveredTargetByRow.removeAll()
+        rows.forEach { $0.tiles.resetReportedHoverTarget() }
+        let items = navigationItems()
+        guard let index = items.firstIndex(where: { $0.isCurrent }) ?? items.indices.first else { return }
+        let target = items[index].target
+        baseKeyboardTarget = target
+        keyboardTarget = target
+        keyboardSpaceIndex = index
+        for item in items { item.setFocused(item.target == target, animated) }
+        scrollToVisible(items[index].frame)
+    }
+
     func restoreKeyboardFocus(to spaceID: UInt64) {
         pendingClosureFocus = nil
-        keyboardTarget = .desktop(spaceID)
+        hoveredTargetByRow.removeAll()
+        rows.forEach { $0.tiles.resetReportedHoverTarget() }
+        let target: NavigationTarget = .desktop(spaceID)
+        baseKeyboardTarget = target
+        keyboardTarget = target
         let items = navigationItems()
-        if let index = items.firstIndex(where: { $0.target == .desktop(spaceID) }) {
+        if let index = items.firstIndex(where: { $0.target == target }) {
             keyboardSpaceIndex = index
-            for item in items { item.setFocused(item.target == keyboardTarget) }
+            for item in items { item.setFocused(item.target == target, false) }
             scrollToVisible(items[index].frame)
+        }
+    }
+
+    private func updateHoverTarget(_ target: NavigationTarget, for displayID: CGDirectDisplayID) {
+        guard !hasActiveDesktopGesture, keyboardLockedPointerLocation == nil else { return }
+        hoveredTargetByRow = [displayID: target]
+        guard target != keyboardTarget else { return }
+        let items = navigationItems()
+        keyboardTarget = target
+        keyboardSpaceIndex = items.firstIndex { $0.target == target }
+        for item in items { item.setFocused(item.target == target, true) }
+    }
+
+    func clearSectionHover() {
+        guard !hasActiveDesktopGesture else { return }
+        hoveredTargetByRow.removeAll()
+        rows.forEach { $0.tiles.resetReportedHoverTarget() }
+        let nextTarget = baseKeyboardTarget
+        guard nextTarget != keyboardTarget else { return }
+        let items = navigationItems()
+        keyboardTarget = nextTarget
+        keyboardSpaceIndex = nextTarget.flatMap { t in items.firstIndex { $0.target == t } }
+        for item in items { item.setFocused(item.target == nextTarget, true) }
+    }
+
+    fileprivate func clearSectionHoverIfPointerOutside() {
+        guard allowPointerHover(fromUserPointerEvent: true) else { return }
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if !bounds.contains(point) {
+            clearSectionHover()
         }
     }
 
@@ -1800,7 +2009,7 @@ final class DesktopDisplaySectionsView: NSView {
                     target: .desktop(tile.id),
                     view: tile.button,
                     frame: tile.button.convert(tile.button.bounds, to: self),
-                    setFocused: { tile.button.isKeyboardFocused = $0 },
+                    setFocused: { tile.button.setKeyboardFocused($0, animated: $1) },
                     isCurrent: tile.button.belongsToActiveDisplay && tile.button.state == .on
                 )
             }
@@ -1809,7 +2018,7 @@ final class DesktopDisplaySectionsView: NSView {
                     target: .add(row.id),
                     view: addBtn,
                     frame: addBtn.convert(addBtn.bounds, to: self),
-                    setFocused: { addBtn.isKeyboardFocused = $0 },
+                    setFocused: { addBtn.setKeyboardFocused($0, animated: $1) },
                     isCurrent: false
                 ))
             }
@@ -1817,7 +2026,7 @@ final class DesktopDisplaySectionsView: NSView {
         }
     }
 
-    func handleNavigationKey(_ key: UInt16) -> Bool {
+    func handleNavigationKey(_ key: UInt16, pointerScreenPoint: NSPoint = NSEvent.mouseLocation) -> Bool {
         guard !hasActiveDesktopGesture else { return false }
         let items = navigationItems()
         guard !items.isEmpty else { return false }
@@ -1830,6 +2039,7 @@ final class DesktopDisplaySectionsView: NSView {
             case .desktop(let spaceID):
                 onSelect?(spaceID)
             case .add(let displayID):
+                lockPointerForKeyboardNavigation(at: pointerScreenPoint)
                 onAdd?(displayID)
             }
             return true
@@ -1837,6 +2047,7 @@ final class DesktopDisplaySectionsView: NSView {
             switch items[index].target {
             case .desktop(let spaceID):
                 if onClose?(spaceID) == true {
+                    lockPointerForKeyboardNavigation(at: pointerScreenPoint)
                     handleDesktopClosure(spaceID)
                     return true
                 }
@@ -1845,6 +2056,7 @@ final class DesktopDisplaySectionsView: NSView {
                 let prevIndex = max(0, index - 1)
                 guard items.indices.contains(prevIndex),
                       case .desktop(let spaceID) = items[prevIndex].target else { return false }
+                lockPointerForKeyboardNavigation(at: pointerScreenPoint)
                 restoreKeyboardFocus(to: spaceID)
                 return true
             }
@@ -1867,9 +2079,11 @@ final class DesktopDisplaySectionsView: NSView {
         } else {
             return false
         }
+        lockPointerForKeyboardNavigation(at: pointerScreenPoint)
+        baseKeyboardTarget = items[next].target
         keyboardTarget = items[next].target
         keyboardSpaceIndex = next
-        for item in items { item.setFocused(item.target == keyboardTarget) }
+        for item in items { item.setFocused(item.target == keyboardTarget, true) }
         scrollToVisible(items[next].frame)
         return true
     }
@@ -1881,6 +2095,8 @@ final class DesktopDisplaySectionsView: NSView {
     var onClose: ((UInt64) -> Bool)?
     var onReorder: ((UInt64, UInt64) -> Void)?
     var onAppend: ((UInt64, UInt64) -> Void)?
+    var onHoverTargetChanged: ((DesktopDisplaySectionsView.NavigationTarget?) -> Void)?
+    private var reportedHoverTarget: DesktopDisplaySectionsView.NavigationTarget?
     private var rows: [(id: CGDirectDisplayID, label: NSTextField, dot: ActiveDisplayDot, tiles: DesktopTilesView)] = []
     private var visibilityAnimation: EasedAnimation?
     private var menuResizeAnimation: EasedAnimation?
@@ -1930,10 +2146,16 @@ final class DesktopDisplaySectionsView: NSView {
             }
             return true
         }
-        let maxBoxes = sections.map { $0.snapshot.managerSpaceIDs.count + (sectionCanAdd($0) ? 1 : 0) }.max() ?? 0
+        let needsWideRow = sections.contains { section in
+            DesktopTilesView.requiresWideRow(
+                desktopCount: section.snapshot.managerSpaceIDs.count,
+                showsAddButton: sectionCanAdd(section),
+                maxColumns: maxColumns
+            )
+        }
         let targetWidth: CGFloat = sections.isEmpty
             ? (bounds.width > 0 ? bounds.width : DesktopTilesView.compactRowWidth)
-            : ((maxColumns >= 5 && maxBoxes >= 5) ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth)
+            : (needsWideRow ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth)
         let previousWidth = frame.width
         let previousWindowFrame = window?.frame
         let widthChanged = abs(previousWidth - targetWidth) > 0.5
@@ -1958,7 +2180,14 @@ final class DesktopDisplaySectionsView: NSView {
                 dot.identifier = NSUserInterfaceItemIdentifier("activeDisplayDot")
                 dot.setAccessibilityElement(false)
                 let tiles = DesktopTilesView(frame: NSRect(x: 0, y: 0, width: targetWidth, height: 0))
-                tiles.onSelect = { [weak self] in self?.onSelect?($0) }
+                tiles.onSelect = { [weak self] spaceID in
+                    self?.baseKeyboardTarget = .desktop(spaceID)
+                    self?.onSelect?(spaceID)
+                }
+                let rowDisplayID = section.snapshot.displayID
+                tiles.onHoverTargetChanged = { [weak self] target in
+                    self?.updateHoverTarget(target, for: rowDisplayID)
+                }
                 tiles.onAdd = { [weak self] in self?.onAdd?(section.snapshot.displayID) }
                 tiles.onClose = { [weak self] idToClose in
                     if self?.onClose?(idToClose) == true {
@@ -2004,6 +2233,10 @@ final class DesktopDisplaySectionsView: NSView {
                              canAdd: sectionCanAdd(section), canClose: canClose, canReorder: canReorder,
                              maxColumns: maxColumns,
                              isActiveDisplay: section.snapshot.displayID == activeDisplayID)
+            if keyboardLockedPointerLocation != nil {
+                row.label.toolTip = nil
+                row.tiles.setToolTipsHiddenForKeyboard(true)
+            }
             // Desktop identity survives a monitor move. Seed rebuilt destination
             // controls before drawing rather than waiting for the next scan.
             row.tiles.updateApplicationIcons(applicationIconsBySpace)
@@ -2088,21 +2321,23 @@ final class DesktopDisplaySectionsView: NSView {
                 pendingClosureFocus = nil
             } else if !items.contains(where: { $0.target == .desktop(pending.removed) }) {
                 keyboardTarget = .desktop(pending.successor)
+                baseKeyboardTarget = keyboardTarget
                 pendingClosureFocus = nil
             }
         }
         if let target = keyboardTarget {
             let items = navigationItems()
             if let match = items.first(where: { $0.target == target }) {
-                for item in items { item.setFocused(item.target == target) }
+                for item in items { item.setFocused(item.target == target, false) }
                 keyboardSpaceIndex = items.firstIndex { $0.target == target }
                 scrollToVisible(match.frame)
             } else if !items.isEmpty {
                 let targetIndex = min(items.count - 1, max(0, keyboardSpaceIndex ?? 0))
                 let newTarget = items[targetIndex].target
                 keyboardTarget = newTarget
+                if hoveredTargetByRow.isEmpty { baseKeyboardTarget = newTarget }
                 keyboardSpaceIndex = targetIndex
-                for item in items { item.setFocused(item.target == newTarget) }
+                for item in items { item.setFocused(item.target == newTarget, false) }
                 scrollToVisible(items[targetIndex].frame)
             }
         }
@@ -2299,9 +2534,285 @@ final class DesktopDisplaySectionsView: NSView {
         super.layout()
         arrangeSections()
     }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let sectionHoverArea { removeTrackingArea(sectionHoverArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect, .assumeInside],
+            owner: self
+        )
+        addTrackingArea(area)
+        sectionHoverArea = area
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard allowPointerHover(fromUserPointerEvent: true) else { return }
+        clearSectionHover()
+    }
+}
+
+private final class DesktopCloseButton: NSButton {
+    var onPressStateChanged: ((_ hovered: Bool, _ pressed: Bool) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let window else { return }
+        let trackingBounds = bounds.insetBy(dx: -3, dy: -3)
+        onPressStateChanged?(true, true)
+        var completed = false
+        while !completed {
+            guard let next = window.nextEvent(
+                matching: [.leftMouseDragged, .leftMouseUp],
+                until: Date(timeIntervalSinceNow: 0.1),
+                inMode: .eventTracking,
+                dequeue: true
+            ) else {
+                if NSEvent.pressedMouseButtons & 1 == 0 {
+                    let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                    let inside = trackingBounds.contains(point)
+                    onPressStateChanged?(inside, false)
+                    if inside {
+                        sendAction(action, to: target)
+                    }
+                    completed = true
+                }
+                continue
+            }
+            let point = convert(next.locationInWindow, from: nil)
+            let inside = trackingBounds.contains(point)
+            if next.type == .leftMouseUp {
+                onPressStateChanged?(inside, false)
+                if inside {
+                    sendAction(action, to: target)
+                }
+                completed = true
+            } else {
+                onPressStateChanged?(inside, inside)
+            }
+        }
+    }
+}
+
+/// Circular Liquid Glass close badge mirroring `MissionControlWindowClose.CloseBadgeView`:
+/// pure `.clear` glass at rest on macOS 26+, tinting bright `.systemRed` when hovered or pressed.
+private final class DesktopCloseBadgeView: NSView {
+    let button: DesktopCloseButton
+    var targetSpaceID: UInt64?
+    var fadeGeneration: UInt = 0
+    var fadeAnimation: EasedAnimation?
+    var isInteractive = true
+    private var glassView: NSView?
+    private var fallbackTintView: NSView?
+    private var interactionAnimation: EasedAnimation?
+    private(set) var currentFadeScale: CGFloat = 1
+    private var interactionScale: CGFloat = 1
+    private(set) var isHovered = false
+    private(set) var isPressed = false
+
+    init(size: CGFloat, target: AnyObject?, action: Selector?) {
+        let button = DesktopCloseButton(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        button.title = ""
+        button.identifier = NSUserInterfaceItemIdentifier("desktopClose")
+        button.isBordered = false
+        button.setButtonType(.momentaryPushIn)
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close desktop")?
+            .withSymbolConfiguration(.init(pointSize: 6.5, weight: .bold))
+        button.contentTintColor = .labelColor
+        button.target = target
+        button.action = action
+        button.autoresizingMask = [.width, .height]
+        button.wantsLayer = true
+        button.layer?.shadowColor = NSColor.black.cgColor
+        button.layer?.shadowOpacity = 0.28
+        button.layer?.shadowRadius = 1.5
+        button.layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+        self.button = button
+
+        super.init(frame: NSRect(origin: .zero, size: NSSize(width: size, height: size)))
+        wantsLayer = true
+        layer?.masksToBounds = false
+        let radius = size / 2
+
+        button.onPressStateChanged = { [weak self] hovered, pressed in
+            self?.setInteractionState(hovered: hovered, pressed: pressed, animated: true)
+        }
+
+        if #available(macOS 26.0, *) {
+            // Pure `.clear` Liquid Glass with no inner fill view keeps full
+            // live lensing, specular rim, and background refraction while
+            // keeping `.systemRed` bright and vivid.
+            let glass = NSGlassEffectView(frame: bounds)
+            glass.style = .clear
+            glass.cornerRadius = radius
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.contentView = button
+            glass.autoresizingMask = [.width, .height]
+            addSubview(glass)
+            self.glassView = glass
+        } else {
+            let material = NSVisualEffectView(frame: bounds)
+            material.material = .hudWindow
+            material.blendingMode = .withinWindow
+            material.state = .active
+            material.maskImage = NSImage(size: bounds.size, flipped: false) { rect in
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: rect).fill()
+                return true
+            }
+            material.autoresizingMask = [.width, .height]
+            addSubview(material)
+
+            let tintFill = NSView(frame: bounds)
+            tintFill.autoresizingMask = [.width, .height]
+            tintFill.wantsLayer = true
+            tintFill.layer?.cornerRadius = radius
+            tintFill.layer?.masksToBounds = true
+            tintFill.layer?.borderWidth = 0.5
+            tintFill.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+            addSubview(tintFill)
+            self.fallbackTintView = tintFill
+            addSubview(button)
+        }
+        applyColors(animated: false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        isInteractive ? super.hitTest(point) : nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { cancelAnimations() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors(animated: false)
+    }
+
+    private func applyColors(animated: Bool = false) {
+        let baseRed = isPressed
+            ? (NSColor.systemRed.blended(withFraction: 0.16, of: .black) ?? .systemRed)
+            : NSColor.systemRed
+        if isPressed {
+            button.contentTintColor = NSColor.white.withAlphaComponent(0.88)
+        } else if isHovered {
+            button.contentTintColor = .white
+        } else {
+            button.contentTintColor = .labelColor
+        }
+
+        if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
+            if isPressed {
+                glass.tintColor = baseRed.withAlphaComponent(0.96)
+            } else if isHovered {
+                glass.tintColor = NSColor.systemRed.withAlphaComponent(0.92)
+            } else {
+                glass.tintColor = nil
+            }
+        } else if let fallbackTintView {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                fallbackTintView.layer?.backgroundColor = baseRed.cgColor
+            }
+            let targetAlpha: CGFloat = isPressed ? 0.94 : (isHovered ? 0.85 : 0)
+            if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.12
+                    fallbackTintView.animator().alphaValue = targetAlpha
+                }
+            } else {
+                fallbackTintView.alphaValue = targetAlpha
+            }
+        }
+    }
+
+    private func applyCombinedTransform() {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = Self.centeredScale(currentFadeScale * interactionScale, in: bounds)
+        CATransaction.commit()
+    }
+
+    func setFadeScale(_ scale: CGFloat) {
+        currentFadeScale = scale
+        applyCombinedTransform()
+    }
+
+    func cancelAnimations() {
+        fadeAnimation?.invalidate()
+        fadeAnimation = nil
+        interactionAnimation?.invalidate()
+        interactionAnimation = nil
+    }
+
+    func setInteractionState(hovered: Bool, pressed: Bool, animated: Bool) {
+        guard hovered != isHovered || pressed != isPressed || !animated else { return }
+        isHovered = hovered
+        isPressed = pressed
+        applyColors(animated: animated)
+
+        let targetScale: CGFloat = pressed ? 0.92 : (hovered ? 1.08 : 1.0)
+        interactionAnimation?.invalidate()
+        interactionAnimation = nil
+        let shouldAnimate = animated
+            && window?.isVisible == true
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        guard shouldAnimate else {
+            interactionScale = targetScale
+            applyCombinedTransform()
+            return
+        }
+        let startScale = interactionScale
+        let duration: TimeInterval = pressed ? 0.09 : 0.16
+        interactionAnimation = EasedAnimation(view: self, duration: duration, curve: easeOutCubic) { [weak self] progress, finished in
+            guard let self else { return }
+            self.interactionScale = startScale + (targetScale - startScale) * progress
+            self.applyCombinedTransform()
+            if finished { self.interactionAnimation = nil }
+        }
+    }
+
+    func resetToHidden() {
+        fadeGeneration &+= 1
+        cancelAnimations()
+        isHovered = false
+        isPressed = false
+        targetSpaceID = nil
+        isInteractive = true
+        currentFadeScale = 1
+        interactionScale = 1
+        applyCombinedTransform()
+        applyColors(animated: false)
+        alphaValue = 0
+        isHidden = true
+    }
+
+    private static func centeredScale(_ scale: CGFloat, in bounds: NSRect) -> CATransform3D {
+        guard scale != 1 else { return CATransform3DIdentity }
+        let cx = bounds.midX
+        let cy = bounds.midY
+        var transform = CATransform3DMakeTranslation(cx, cy, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        transform = CATransform3DTranslate(transform, -cx, -cy, 0)
+        return transform
+    }
 }
 
 final class DesktopTilesView: NSView {
+    static let closeBadgeSize: CGFloat = 14
+    static let closeBadgeCornerOffset: CGFloat = 5
+    private static let closeFadeInDuration: TimeInterval = 0.24
+    private static let closeFadeOutDuration: TimeInterval = 0.20
+    private static let closeHiddenScale: CGFloat = 0.90
     /// How far above its box a desktop's number sits.
     static let numberLabelYOffset: CGFloat = 4.5
     private var numberLabelYOffset: CGFloat { Self.numberLabelYOffset }
@@ -2352,7 +2863,7 @@ final class DesktopTilesView: NSView {
         guard externalDropTarget != nil else { return dragSlots }
         let heights = previewRowHeights
         return Self.tileFrames(count: min(desktopIDs.count + 2, heights.count * columns),
-                               width: bounds.width, heights: heights, maxColumns: maxColumns)
+                               width: bounds.width, heights: heights, maxColumns: effectiveMaxColumns)
     }
 
     /// The row of tiles nearest a point, which a dragged desktop slides along
@@ -2373,7 +2884,7 @@ final class DesktopTilesView: NSView {
     func highlightDesktopDrop(_ identifier: DropTarget?, animated: Bool = true) {
         guard externalDropTarget != identifier else { return }
         externalDropTarget = identifier
-        closeContainer.isHidden = true
+        hideCloseBadge(animated: false)
         if identifier != nil { addButton.setHovered(false, animated: false) }
         applyExternalShuffle(animated: animated)
     }
@@ -2396,7 +2907,7 @@ final class DesktopTilesView: NSView {
         var heights = rowHeights
         // Resting capacity includes every desktop and, when shown, the plus button.
         // External drag previews must fit inside this geometry instead of growing NSMenu.
-        let cellCount = buttons.count + (addButton.isHidden ? 0 : 1)
+        let cellCount = buttons.count + (canAddDesktop ? 1 : 0)
         if !buttons.isEmpty && cellCount > heights.count * columns {
             // A plus-only row has no application icons to accommodate. Do not
             // inherit the expanded height of a populated desktop in another row.
@@ -2416,7 +2927,7 @@ final class DesktopTilesView: NSView {
         let visibleCellCount = requestedCellCount - (hidesAddButton ? 1 : 0)
         externalLayoutWidth = bounds.width
         externalLayoutHeights = heights
-        let slots = Self.tileFrames(count: visibleCellCount, width: bounds.width, heights: heights, maxColumns: maxColumns)
+        let slots = Self.tileFrames(count: visibleCellCount, width: bounds.width, heights: heights, maxColumns: effectiveMaxColumns)
         addButton.isHidden = desktopIDs.isEmpty || hidesAddButton
         NSAnimationContext.runAnimationGroup { context in
             context.duration = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.18 : 0
@@ -2447,6 +2958,21 @@ final class DesktopTilesView: NSView {
     static let compactRowWidth: CGFloat = 206
     static let wideRowWidth: CGFloat = 254
 
+    static func firstRowIncludesTrailingAdd(desktopCount: Int, showsAddButton: Bool, maxColumns: Int) -> Bool {
+        // In the 4-column macOS 27.3+ layout, 4 desktops plus the + tile share
+        // row 1 (5 boxes total) instead of putting + alone on row 2. Once a 5th
+        // desktop exists, row 1 holds only 4 desktops and box 5 wraps to row 2.
+        maxColumns == 4 && desktopCount == 4 && showsAddButton
+    }
+
+    static func requiresWideRow(desktopCount: Int, showsAddButton: Bool, maxColumns: Int) -> Bool {
+        let totalBoxes = desktopCount + (showsAddButton ? 1 : 0)
+        if maxColumns >= 5 {
+            return totalBoxes >= 5
+        }
+        return firstRowIncludesTrailingAdd(desktopCount: desktopCount, showsAddButton: showsAddButton, maxColumns: maxColumns)
+    }
+
     static func columnCount(forWidth width: CGFloat, maxColumns: Int = 5) -> Int {
         min(max(1, maxColumns), width >= 220 ? 5 : 4)
     }
@@ -2468,6 +2994,8 @@ final class DesktopTilesView: NSView {
     var onClose: ((UInt64) -> Void)?
     var onReorder: ((UInt64, UInt64) -> Void)?
     var onAppend: ((UInt64, UInt64) -> Void)?
+    var onHoverTargetChanged: ((DesktopDisplaySectionsView.NavigationTarget) -> Void)?
+    private var reportedHoverTarget: DesktopDisplaySectionsView.NavigationTarget?
     private var dragAppends = false
     private var dragSourceID: UInt64?
     private var dragTargetID: UInt64?
@@ -2484,8 +3012,9 @@ final class DesktopTilesView: NSView {
         heightAnimation?.invalidate()
         heightAnimation = nil
     }
-    private let closeButton = NSButton()
-    private var closeContainer = NSView()
+    private var closeBadge: DesktopCloseBadgeView!
+    private var closeButton: DesktopCloseButton { closeBadge.button }
+    private var fadingCloseBadges: [DesktopCloseBadgeView] = []
     private var hoverArea: NSTrackingArea?
     private var hoveredID: UInt64?
     private var hoveredIndex: Int?
@@ -2572,7 +3101,16 @@ final class DesktopTilesView: NSView {
     private var gestureGeneration: UInt = 0
     private var animationGeneration: UInt = 0
     private var maxColumns: Int = 5
-    private var columns: Int { Self.columnCount(forWidth: bounds.width, maxColumns: maxColumns) }
+    private var canAddDesktop = false
+    private var previousLayoutColumns: Int = 4
+    private var effectiveMaxColumns: Int {
+        Self.firstRowIncludesTrailingAdd(
+            desktopCount: buttons.count,
+            showsAddButton: canAddDesktop,
+            maxColumns: maxColumns
+        ) ? 5 : maxColumns
+    }
+    private var columns: Int { Self.columnCount(forWidth: bounds.width, maxColumns: effectiveMaxColumns) }
     private var isAnimatingChange = false
     private var viewsPendingRemoval: [NSView] = []
 
@@ -2598,16 +3136,9 @@ final class DesktopTilesView: NSView {
             )
         }
         numberLabels[index].needsDisplay = true
-        if !closeContainer.isHidden, let hoveredIndex, buttons.indices.contains(hoveredIndex) {
-            let tile = buttons[hoveredIndex].frame
-            let isFocused = buttons[hoveredIndex].isKeyboardFocused
-            let xOffset: CGFloat = isFocused ? -(tile.width * 0.04) : 0
-            let yOffset: CGFloat = isFocused ? -(tile.height * 0.04) : 0
-            closeContainer.frame = NSRect(x: tile.minX - 7 + xOffset, y: tile.minY - 7 + yOffset, width: 12, height: 12)
-            closeContainer.layer?.zPosition = 100
-            if subviews.last !== closeContainer {
-                addSubview(closeContainer, positioned: .above, relativeTo: nil)
-            }
+        if !closeBadge.isHidden, let hoveredIndex, buttons.indices.contains(hoveredIndex) {
+            closeBadge.frame = closeBadgeFrame(for: hoveredIndex)
+            bringCloseBadgeToFront()
         }
     }
 
@@ -2643,47 +3174,20 @@ final class DesktopTilesView: NSView {
         addButton.action = #selector(addDesktop)
         addButton.setAccessibilityLabel("Add desktop")
         addButton.isHidden = true
-        addSubview(addButton)
-        closeButton.title = ""
-        closeButton.identifier = NSUserInterfaceItemIdentifier("desktopClose")
-        closeButton.isBordered = false
-        closeButton.setButtonType(.momentaryPushIn)
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close desktop")?
-            .withSymbolConfiguration(.init(pointSize: 6, weight: .heavy))
-        closeButton.imagePosition = .imageOnly
-        closeButton.contentTintColor = .labelColor
-        closeButton.target = self
-        closeButton.action = #selector(closeDesktop)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 6
-            glass.tintColor = .systemRed
-            if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
-            glass.wantsLayer = true
-            glass.layer?.cornerRadius = 6
-            glass.layer?.masksToBounds = true
-            glass.layer?.backgroundColor = NSColor.systemRed.cgColor
-            glass.layer?.borderColor = NSColor.black.withAlphaComponent(0.25).cgColor
-            glass.layer?.borderWidth = 0.5
-            glass.layer?.zPosition = 100
-            glass.contentView = closeButton
-            closeContainer = glass
-        } else {
-            closeContainer.wantsLayer = true
-            closeContainer.layer?.cornerRadius = 6
-            closeContainer.layer?.masksToBounds = true
-            closeContainer.layer?.backgroundColor = NSColor.systemRed.cgColor
-            closeContainer.layer?.borderColor = NSColor.black.withAlphaComponent(0.25).cgColor
-            closeContainer.layer?.borderWidth = 0.5
-            closeContainer.layer?.zPosition = 100
-            closeContainer.addSubview(closeButton)
+        addButton.shouldAllowMouseHover = { [weak self] in
+            self?.shouldAllowPointerHover(fromUserPointerEvent: true) ?? true
         }
-        closeButton.wantsLayer = true
-        closeButton.layer?.zPosition = 100
-        closeContainer.identifier = NSUserInterfaceItemIdentifier("desktopCloseContainer")
-        closeContainer.isHidden = true
-        addSubview(closeContainer)
+        addButton.onHoverChanged = { [weak self] hovered in
+            guard let self else { return }
+            if hovered, let displayID = self.latestSnapshot?.displayID {
+                self.reportHoverTarget(.add(displayID))
+            } else {
+                self.reportedHoverTarget = nil
+            }
+        }
+        addSubview(addButton)
+        closeBadge = makeCloseBadge()
+        addSubview(closeBadge)
         dragPreview.isHidden = true
         dragPreview.alphaValue = 1
         addSubview(dragPreview)
@@ -2705,6 +3209,9 @@ final class DesktopTilesView: NSView {
             portalExitButton = nil
             isAnimatingChange = false
             addButton.alphaValue = 1.0
+            hoveredID = nil
+            hoveredIndex = nil
+            hideCloseBadge(animated: false)
             clearKeyboardFocusSelection()
         }
     }
@@ -2722,9 +3229,10 @@ final class DesktopTilesView: NSView {
 
         let point = convert(event.locationInWindow, from: nil)
         guard let index = buttons.firstIndex(where: { $0.frame.contains(point) }) else { return }
+        (superview as? DesktopDisplaySectionsView)?.unlockPointerHover()
         pressedDesktopID = desktopIDs[index]
         mouseDownLocationInWindow = event.locationInWindow
-        closeContainer.isHidden = true
+        hideCloseBadge(animated: false)
         addButton.setHovered(false, animated: false)
         // Holding a desktop clears its tooltip, which stays away until release.
         setTileToolTipsHidden(true)
@@ -2858,7 +3366,8 @@ final class DesktopTilesView: NSView {
             // Keep the app inventory tooltip intact across status refreshes.
             if button.desktopToolTip == nil { button.desktopToolTip = "Desktop \(index + 1)" }
         }
-        addButton.isHidden = ids.isEmpty || !canAdd
+        canAddDesktop = !ids.isEmpty && canAdd
+        addButton.isHidden = !canAddDesktop
         if addButton.isHidden { addButton.setHovered(false, animated: false) }
         hoverEnabled = enabled
         canCloseRegularDesktops = canClose
@@ -2866,11 +3375,11 @@ final class DesktopTilesView: NSView {
             || !(snapshot?.fullscreenSpaceIDs.isEmpty ?? true)
         closingEnabled = enabled && hasClosableDesktops
         closeButton.isEnabled = closingEnabled
-        if !closingEnabled { closeContainer.isHidden = true }
+        if !closingEnabled { hideCloseBadge(animated: false) }
         addButton.interactionBlocked = !enabled
         addButton.isEnabled = canAdd && !ids.isEmpty
         if !addButton.isEnabled { addButton.setHovered(false, animated: false) }
-        addButton.toolTip = canAdd ? "Add a new desktop" : "Desktop creation is unavailable on this macOS version"
+        addButton.addToolTip = canAdd ? "Add a new desktop" : "Desktop creation is unavailable on this macOS version"
     }
 
     func update(_ snapshot: DesktopSelectionSnapshot?, enabled: Bool, canAdd: Bool = true, canClose: Bool = false,
@@ -2934,7 +3443,7 @@ final class DesktopTilesView: NSView {
             finishReorder(cancelled: true)
             hoveredID = nil
             hoveredIndex = nil
-            closeContainer.isHidden = true
+            hideCloseBadge(animated: false)
 
             if !shouldAnimate {
                 buttons.forEach { $0.removeFromSuperview() }
@@ -2952,10 +3461,12 @@ final class DesktopTilesView: NSView {
                 updateButtonProperties(snapshot: snapshot, ids: ids, enabled: enabled,
                                        canAdd: canAdd, canClose: canClose, canReorder: canReorder)
                 refreshRowHeights()
+                previousLayoutColumns = self.columns
                 needsLayout = true
             } else {
                 animationGeneration &+= 1
                 let currentAnimGen = animationGeneration
+                let oldColumns = previousLayoutColumns
                 let oldPlusFrame = addButton.frame
                 self.isAnimatingChange = true
 
@@ -3008,10 +3519,10 @@ final class DesktopTilesView: NSView {
                 // repeats the number of the neighbor that takes its place.
                 var departingCopies: [Int: [NSView]] = [:]
                 if usesConveyor {
-                    let columns = self.columns
+                    let newColumns = self.columns
                     for (newIndex, identifier) in newIDs.enumerated() {
                         guard let oldIndex = oldIDs.firstIndex(of: identifier),
-                              oldIndex / columns != newIndex / columns,
+                              oldIndex / oldColumns != newIndex / newColumns,
                               let button = existingButtons[identifier],
                               let label = existingLabels[identifier] else { continue }
                         departingCopies[newIndex] = [Self.replica(of: button), Self.snapshot(of: label)].compactMap { $0 }
@@ -3023,8 +3534,9 @@ final class DesktopTilesView: NSView {
                     count: newButtons.count + (addButton.isHidden ? 0 : 1),
                     width: bounds.width,
                     heights: heights,
-                    maxColumns: maxColumns
+                    maxColumns: effectiveMaxColumns
                 )
+                previousLayoutColumns = self.columns
 
                 let labelYOffset = numberLabelYOffset
                 for (button, label) in newAddedButtons {
@@ -3238,7 +3750,7 @@ final class DesktopTilesView: NSView {
             let delay = firstDelay + stagger * CFTimeInterval(step) - (move.changesRow && !isInsertion ? 0.04 : 0)
             for copy in move.copies {
                 if copy.superview == nil {
-                    addSubview(copy, positioned: .below, relativeTo: closeContainer)
+                    addSubview(copy, positioned: .below, relativeTo: closeBadge)
                     viewsPendingRemoval.append(copy)
                 }
                 slideOff(copy, by: exitOffset, delay: delay, frameRate: frameRate)
@@ -3454,11 +3966,8 @@ final class DesktopTilesView: NSView {
         isAnimatingChange = false
         refreshRowHeights()
         dragSlots = buttons.map(\.frame)
-        if subviews.last !== closeContainer {
-            addSubview(closeContainer, positioned: .above, relativeTo: nil)
-        }
-        closeContainer.layer?.zPosition = 100
-        updateHover()
+        bringCloseBadgeToFront()
+        updateHover(fromUserPointerEvent: false)
     }
 
     private var rowHeights: [CGFloat] {
@@ -3531,7 +4040,7 @@ final class DesktopTilesView: NSView {
         let heights = previewRowHeights
 
         let cellCount = buttons.isEmpty ? 0 : buttons.count + (addButton.isHidden ? 0 : 1)
-        let frames = Self.tileFrames(count: cellCount, width: bounds.width, heights: heights, maxColumns: maxColumns)
+        let frames = Self.tileFrames(count: cellCount, width: bounds.width, heights: heights, maxColumns: effectiveMaxColumns)
         let labelYOffset = numberLabelYOffset
         for (index, button) in buttons.enumerated() {
             button.frame = frames[index]
@@ -3543,14 +4052,12 @@ final class DesktopTilesView: NSView {
             addButton.frame = last
         }
         dragSlots = buttons.map(\.frame)
+        previousLayoutColumns = self.columns
         applyShuffle(animated: false)
         if externalDropTarget != nil { applyExternalShuffle(animated: false) }
         // Keep the close control above all numbered buttons after a rebuild.
-        if subviews.last !== closeContainer {
-            addSubview(closeContainer, positioned: .above, relativeTo: nil)
-        }
-        closeContainer.layer?.zPosition = 100
-        updateHover()
+        bringCloseBadgeToFront()
+        updateHover(fromUserPointerEvent: false)
     }
 
     func updateApplicationIcons(_ applications: [UInt64: [DesktopApplicationIcon]]) {
@@ -3671,7 +4178,7 @@ final class DesktopTilesView: NSView {
             dragSourceID = desktopIDs[button.tag]
             dragOriginalIDs = desktopIDs
             previewOrder = desktopIDs
-            closeContainer.isHidden = true
+            hideCloseBadge(animated: false)
             addButton.setHovered(false, animated: false)
             if let image = button.dragImage() { dragPreview.image = image }
             dragPreview.frame.size = button.frame.size
@@ -3753,6 +4260,12 @@ final class DesktopTilesView: NSView {
         placeDraggedNumberLabel()
     }
 
+    func setToolTipsHiddenForKeyboard(_ hidden: Bool) {
+        if !hidden && hasActiveDesktopGesture { return }
+        buttons.forEach { $0.hidesToolTip = hidden }
+        addButton.hidesToolTip = hidden
+    }
+
     /// Every display's tiles, since a desktop can be dragged onto another display's row.
     private func setTileToolTipsHidden(_ hidden: Bool) {
         func visit(_ view: NSView) {
@@ -3817,23 +4330,250 @@ final class DesktopTilesView: NSView {
         hoverArea = area
     }
 
-    override func mouseEntered(with event: NSEvent) { updateHover() }
-    override func mouseMoved(with event: NSEvent) { updateHover() }
+    override func mouseEntered(with event: NSEvent) { updateHover(fromUserPointerEvent: true) }
+    override func mouseMoved(with event: NSEvent) { updateHover(fromUserPointerEvent: true) }
     override func mouseExited(with event: NSEvent) { clearHover() }
+
+    fileprivate func resetReportedHoverTarget() {
+        reportedHoverTarget = nil
+    }
+
+    private func reportHoverTarget(_ target: DesktopDisplaySectionsView.NavigationTarget) {
+        guard reportedHoverTarget != target else { return }
+        reportedHoverTarget = target
+        onHoverTargetChanged?(target)
+    }
+
+    private func makeCloseBadge() -> DesktopCloseBadgeView {
+        let badge = DesktopCloseBadgeView(size: Self.closeBadgeSize, target: self, action: #selector(closeDesktop))
+        badge.identifier = NSUserInterfaceItemIdentifier("desktopCloseContainer")
+        badge.button.isEnabled = closingEnabled
+        badge.layer?.zPosition = 101
+        badge.alphaValue = 0
+        badge.isHidden = true
+        return badge
+    }
+
+    private func closeBadgeFrame(for index: Int) -> NSRect {
+        guard buttons.indices.contains(index) else { return .zero }
+        let tile = buttons[index].frame
+        let isFocused = buttons[index].isKeyboardFocused
+        let xOffset: CGFloat = isFocused ? -(tile.width * 0.04) : 0
+        let yOffset: CGFloat = isFocused ? -(tile.height * 0.04) : 0
+        return NSRect(
+            x: tile.minX - Self.closeBadgeCornerOffset + xOffset,
+            y: tile.minY - Self.closeBadgeCornerOffset + yOffset,
+            width: Self.closeBadgeSize,
+            height: Self.closeBadgeSize
+        )
+    }
+
+    private func isPointInActiveCloseButton(_ point: NSPoint, index: Int) -> Bool {
+        closeHitbox(for: index).contains(point) || closeBadge.frame.contains(point)
+    }
+
+    private func bringCloseBadgeToFront() {
+        closeBadge.layer?.zPosition = 101
+        if subviews.last !== closeBadge {
+            addSubview(closeBadge, positioned: .above, relativeTo: nil)
+        }
+    }
+
+    private func hideCloseBadge(animated: Bool) {
+        if !animated || window == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            closeBadge.resetToHidden()
+            let lingering = fadingCloseBadges
+            fadingCloseBadges.removeAll()
+            for badge in lingering {
+                badge.fadeGeneration &+= 1
+                badge.cancelAnimations()
+                badge.isHidden = true
+                badge.removeFromSuperview()
+            }
+            return
+        }
+        guard !closeBadge.isHidden else { return }
+        let outgoing = closeBadge!
+        outgoing.identifier = nil
+        outgoing.button.identifier = nil
+        outgoing.isInteractive = false
+        outgoing.button.isEnabled = false
+        outgoing.layer?.zPosition = 100
+        closeBadge = makeCloseBadge()
+        addSubview(closeBadge, positioned: .above, relativeTo: nil)
+        dismissCloseBadge(outgoing, animated: true)
+    }
+
+    private func dismissCloseBadge(_ badge: DesktopCloseBadgeView, animated: Bool) {
+        badge.fadeGeneration &+= 1
+        let fadeID = badge.fadeGeneration
+        badge.fadeAnimation?.invalidate()
+        badge.fadeAnimation = nil
+        let shouldAnimate = animated
+            && !badge.isHidden
+            && window != nil
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldAnimate else {
+            badge.cancelAnimations()
+            badge.isHidden = true
+            badge.removeFromSuperview()
+            fadingCloseBadges.removeAll { $0 === badge }
+            return
+        }
+        if !fadingCloseBadges.contains(where: { $0 === badge }) {
+            fadingCloseBadges.append(badge)
+        }
+        let startAlpha = badge.alphaValue
+        let startScale = badge.currentFadeScale
+        let duration = max(0.06, Self.closeFadeOutDuration * Double(max(0, startAlpha)))
+        badge.fadeAnimation = EasedAnimation(view: badge, duration: duration, curve: easeOutSine) { [weak self, weak badge] progress, finished in
+            guard let self, let badge, badge.fadeGeneration == fadeID else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            badge.alphaValue = startAlpha * (1 - progress)
+            badge.setFadeScale(startScale + (Self.closeHiddenScale - startScale) * progress)
+            CATransaction.commit()
+            if finished {
+                badge.cancelAnimations()
+                badge.isHidden = true
+                badge.removeFromSuperview()
+                self.fadingCloseBadges.removeAll { $0 === badge }
+            }
+        }
+    }
+
+    private func presentCloseBadge(for index: Int, spaceID: UInt64, isOverClose: Bool) {
+        guard closingEnabled else {
+            hideCloseBadge(animated: false)
+            return
+        }
+        let targetFrame = closeBadgeFrame(for: index)
+        let closeTitle: String
+        if buttons[index].representsFullscreenSpace {
+            if let appName = latestSnapshot?.fullscreenApplicationNames[spaceID], !appName.isEmpty {
+                closeTitle = "Close \(appName)"
+            } else {
+                closeTitle = "Close Fullscreen Desktop"
+            }
+        } else {
+            let desktopNumber = latestSnapshot?.desktopIDs.firstIndex(of: spaceID).map { $0 + 1 }
+                ?? index + 1
+            closeTitle = "Close Desktop \(desktopNumber)"
+        }
+
+        // Steady hover on the same desktop: follow focus offset and update clear-to-red tint.
+        if !closeBadge.isHidden && closeBadge.targetSpaceID == spaceID {
+            if closeBadge.frame != targetFrame {
+                closeBadge.frame = targetFrame
+            }
+            closeBadge.button.isEnabled = closingEnabled
+            closeBadge.button.toolTip = closeTitle
+            closeBadge.button.setAccessibilityLabel(closeTitle)
+            bringCloseBadgeToFront()
+            closeBadge.setInteractionState(hovered: isOverClose, pressed: closeBadge.isPressed, animated: true)
+            return
+        }
+
+        // Fade the previous desktop's badge out in place so it never glides to another box.
+        if !closeBadge.isHidden && closeBadge.targetSpaceID != spaceID {
+            hideCloseBadge(animated: true)
+        }
+
+        let resumingSameDesktop: Bool
+        if let reuseIndex = fadingCloseBadges.firstIndex(where: { $0.targetSpaceID == spaceID && !$0.isHidden }) {
+            let reused = fadingCloseBadges.remove(at: reuseIndex)
+            reused.fadeGeneration &+= 1
+            reused.isInteractive = true
+            reused.button.isEnabled = closingEnabled
+            reused.identifier = NSUserInterfaceItemIdentifier("desktopCloseContainer")
+            reused.button.identifier = NSUserInterfaceItemIdentifier("desktopClose")
+            closeBadge.removeFromSuperview()
+            closeBadge = reused
+            resumingSameDesktop = true
+        } else {
+            resumingSameDesktop = false
+        }
+
+        closeBadge.targetSpaceID = spaceID
+        closeBadge.frame = targetFrame
+        closeBadge.button.isEnabled = closingEnabled
+        closeBadge.button.toolTip = closeTitle
+        closeBadge.button.setAccessibilityLabel(closeTitle)
+        bringCloseBadgeToFront()
+
+        if window == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            closeBadge.cancelAnimations()
+            closeBadge.setFadeScale(1)
+            closeBadge.alphaValue = 1
+            closeBadge.isHidden = false
+            closeBadge.setInteractionState(hovered: isOverClose, pressed: false, animated: false)
+        } else {
+            closeBadge.fadeGeneration &+= 1
+            closeBadge.fadeAnimation?.invalidate()
+            closeBadge.fadeAnimation = nil
+            if !resumingSameDesktop {
+                closeBadge.alphaValue = 0
+                closeBadge.setFadeScale(Self.closeHiddenScale)
+                closeBadge.setInteractionState(hovered: isOverClose, pressed: false, animated: false)
+                closeBadge.isHidden = false
+            } else {
+                closeBadge.setInteractionState(hovered: isOverClose, pressed: false, animated: true)
+            }
+            let startAlpha = resumingSameDesktop ? closeBadge.alphaValue : 0
+            let startScale = resumingSameDesktop ? closeBadge.currentFadeScale : Self.closeHiddenScale
+            let fadeID = closeBadge.fadeGeneration
+            let duration = max(0.06, Self.closeFadeInDuration * Double(max(0, 1 - startAlpha)))
+            closeBadge.fadeAnimation = EasedAnimation(view: closeBadge, duration: duration, curve: easeOutSine) { [weak badge = closeBadge] progress, finished in
+                guard let badge, badge.fadeGeneration == fadeID else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                badge.alphaValue = startAlpha + (1 - startAlpha) * progress
+                badge.setFadeScale(startScale + (1 - startScale) * progress)
+                CATransaction.commit()
+                if finished { badge.fadeAnimation = nil }
+            }
+        }
+    }
+
+    func clearHoverForKeyboardNavigation() {
+        hoveredID = nil
+        hoveredIndex = nil
+        hideCloseBadge(animated: true)
+        buttons.forEach { $0.isTileHovered = false }
+        reportedHoverTarget = nil
+        addButton.setHovered(false, animated: true)
+    }
 
     private func clearHover() {
         hoveredID = nil
         hoveredIndex = nil
-        closeContainer.isHidden = true
+        hideCloseBadge(animated: true)
         buttons.forEach { $0.isTileHovered = false }
         addButton.setHovered(false, animated: true)
+        reportedHoverTarget = nil
+        (superview as? DesktopDisplaySectionsView)?.clearSectionHoverIfPointerOutside()
     }
 
-    private func updateHover() {
-        guard let window else { return }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    private func shouldAllowPointerHover(atScreenPoint screenPoint: NSPoint = NSEvent.mouseLocation,
+                                         fromUserPointerEvent: Bool) -> Bool {
+        guard let sections = superview as? DesktopDisplaySectionsView else { return true }
+        return sections.allowPointerHover(atScreenPoint: screenPoint, fromUserPointerEvent: fromUserPointerEvent)
+    }
+
+    func handlePointerHover(at point: NSPoint,
+                            screenPoint: NSPoint = NSEvent.mouseLocation,
+                            fromUserPointerEvent: Bool) {
+        guard shouldAllowPointerHover(atScreenPoint: screenPoint, fromUserPointerEvent: fromUserPointerEvent) else {
+            return
+        }
         showCloseControl(at: point)
         updateAddButtonHover(at: point)
+    }
+
+    private func updateHover(fromUserPointerEvent: Bool) {
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        handlePointerHover(at: point, fromUserPointerEvent: fromUserPointerEvent)
     }
 
     private func updateAddButtonHover(at point: NSPoint) {
@@ -3856,17 +4596,14 @@ final class DesktopTilesView: NSView {
 
     func closeHitbox(for index: Int) -> NSRect {
         guard buttons.indices.contains(index) else { return .zero }
-        let tile = buttons[index].frame
-        let isFocused = buttons[index].isKeyboardFocused
-        let xOffset: CGFloat = isFocused ? -(tile.width * 0.04) : 0
-        let yOffset: CGFloat = isFocused ? -(tile.height * 0.04) : 0
-        let closeFrame = NSRect(x: tile.minX - 7 + xOffset, y: tile.minY - 7 + yOffset, width: 12, height: 12)
+        let closeFrame = closeBadgeFrame(for: index)
         let leftLimit: CGFloat = (index % columns == 0) ? 0 : buttons[index - 1].frame.maxX
         let topLimit: CGFloat = (index < columns) ? 0 : buttons[index - columns].frame.maxY
-        let minX = max(leftLimit, closeFrame.minX - 6)
-        let minY = max(topLimit, closeFrame.minY - 6)
-        let maxX = closeFrame.maxX + 6
-        let maxY = closeFrame.maxY + 6
+        let margin: CGFloat = 2
+        let minX = max(leftLimit, closeFrame.minX - margin)
+        let minY = max(topLimit, closeFrame.minY - margin)
+        let maxX = closeFrame.maxX + margin
+        let maxY = closeFrame.maxY + margin
         return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
@@ -3878,12 +4615,13 @@ final class DesktopTilesView: NSView {
         // the close badge nor the add button may take over midway through it.
         if pressedDesktopID != nil || dragSourceID != nil { return self }
         if closingEnabled && !isAnimatingChange {
-            if !closeContainer.isHidden, let hoveredIndex, closeHitbox(for: hoveredIndex).contains(local) {
+            if !closeBadge.isHidden, let hoveredIndex, isPointInActiveCloseButton(local, index: hoveredIndex) {
                 return closeButton
             }
-            if buttons.indices.contains(where: {
-                isTileClosable(at: $0) && closeHitbox(for: $0).contains(local)
-            }) {
+            if shouldAllowPointerHover(fromUserPointerEvent: false),
+               buttons.indices.contains(where: {
+                   isTileClosable(at: $0) && closeHitbox(for: $0).contains(local)
+               }) {
                 showCloseControl(at: local)
                 return closeButton
             }
@@ -3906,10 +4644,11 @@ final class DesktopTilesView: NSView {
         guard hoverEnabled else {
             hoveredID = nil
             hoveredIndex = nil
-            closeContainer.isHidden = true
+            hideCloseBadge(animated: false)
             return
         }
-        if !closeContainer.isHidden, let hoveredIndex, closeHitbox(for: hoveredIndex).contains(point) {
+        if !closeBadge.isHidden, let hoveredIndex, isPointInActiveCloseButton(point, index: hoveredIndex) {
+            closeBadge.setInteractionState(hovered: true, pressed: closeBadge.isPressed, animated: true)
             return
         }
         let targetIndex = buttons.indices.first(where: { closeHitbox(for: $0).contains(point) })
@@ -3917,44 +4656,28 @@ final class DesktopTilesView: NSView {
         guard let index = targetIndex else {
             hoveredID = nil
             hoveredIndex = nil
-            closeContainer.isHidden = true
+            hideCloseBadge(animated: true)
             buttons.forEach { $0.isTileHovered = false }
+            if addButton.isAddButtonHovered, let displayID = latestSnapshot?.displayID {
+                reportHoverTarget(.add(displayID))
+            } else {
+                reportedHoverTarget = nil
+            }
             return
         }
         hoveredIndex = index
         hoveredID = desktopIDs[index]
         for (offset, button) in buttons.enumerated() { button.isTileHovered = offset == index }
+        reportHoverTarget(.desktop(desktopIDs[index]))
         guard isTileClosable(at: index) else {
             hoveredID = nil
             hoveredIndex = nil
-            closeContainer.isHidden = true
+            hideCloseBadge(animated: true)
             return
         }
-        let tile = buttons[index].frame
-        let isFocused = buttons[index].isKeyboardFocused
-        let xOffset: CGFloat = isFocused ? -(tile.width * 0.04) : 0
-        let yOffset: CGFloat = isFocused ? -(tile.height * 0.04) : 0
-        closeContainer.frame = NSRect(x: tile.minX - 7 + xOffset, y: tile.minY - 7 + yOffset, width: 12, height: 12)
-        closeButton.frame = closeContainer.bounds
-        closeContainer.layer?.zPosition = 100
-        if subviews.last !== closeContainer {
-            addSubview(closeContainer, positioned: .above, relativeTo: nil)
-        }
-        let closeTitle: String
-        if buttons[index].representsFullscreenSpace {
-            if let appName = latestSnapshot?.fullscreenApplicationNames[desktopIDs[index]], !appName.isEmpty {
-                closeTitle = "Close \(appName)"
-            } else {
-                closeTitle = "Close Fullscreen Desktop"
-            }
-        } else {
-            let desktopNumber = latestSnapshot?.desktopIDs.firstIndex(of: desktopIDs[index]).map { $0 + 1 }
-                ?? index + 1
-            closeTitle = "Close Desktop \(desktopNumber)"
-        }
-        closeButton.toolTip = closeTitle
-        closeButton.setAccessibilityLabel(closeTitle)
-        closeContainer.isHidden = !closingEnabled
+        let isOverClose = closeHitbox(for: index).contains(point)
+            || (!closeBadge.isHidden && closeBadge.targetSpaceID == desktopIDs[index] && closeBadge.frame.contains(point))
+        presentCloseBadge(for: index, spaceID: desktopIDs[index], isOverClose: isOverClose)
     }
 
     @objc private func closeDesktop() {
@@ -3965,7 +4688,7 @@ final class DesktopTilesView: NSView {
         let idToClose = hoveredID
         self.hoveredID = nil
         self.hoveredIndex = nil
-        self.closeContainer.isHidden = true
+        hideCloseBadge(animated: true)
         onClose?(idToClose)
     }
 

@@ -55,8 +55,8 @@ final class MissionControlWindowClose {
 
     private var timer: Timer?
     private var tap: EventTap?
-    private var panel: NSPanel?
-    private var button: NSButton?
+    private var activeBadge: BadgeInstance?
+    private var fadingBadges: [BadgeInstance] = []
     private var target: Target?
     private var pressedTarget: Target?
     private var buttonRect = CGRect.zero
@@ -69,6 +69,8 @@ final class MissionControlWindowClose {
     private var generation = 0
     private var busy = false
     private var readyAt: TimeInterval = 0
+    private var lastMouseMoveRefresh: TimeInterval = 0
+    private var pendingMouseMoveRefresh = false
 
     var isSuppressedByGesture: Bool {
         swipingDown || trackpadContacts >= 3
@@ -168,11 +170,35 @@ final class MissionControlWindowClose {
         swipingDown = false
         swipeDownResetWorkItem?.cancel()
         swipeDownResetWorkItem = nil
+        lastMouseMoveRefresh = 0
+        pendingMouseMoveRefresh = false
         consumedKeys.removeAll()
-        hide()
-        panel?.close()
-        panel = nil
-        button = nil
+        hide(animated: false)
+    }
+
+    private func scheduleMouseMoveRefresh() {
+        guard active, !suspended, !busy, !windowDragInProgress,
+              pressedTarget == nil, !isSuppressedByGesture,
+              ProcessInfo.processInfo.systemUptime >= readyAt,
+              !pendingMouseMoveRefresh else { return }
+        pendingMouseMoveRefresh = true
+        let request = generation
+        let delay = max(0, 0.025 - (CACurrentMediaTime() - lastMouseMoveRefresh))
+        let runRefresh: @MainActor () -> Void = { [weak self] in
+            guard let self, self.active, self.generation == request else { return }
+            self.pendingMouseMoveRefresh = false
+            self.lastMouseMoveRefresh = CACurrentMediaTime()
+            self.refresh()
+        }
+        if delay == 0 {
+            RunLoop.main.perform(inModes: [.common]) {
+                MainActor.assumeIsolated { runRefresh() }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { runRefresh() }
+            }
+        }
     }
 
     private func installTap() -> Bool {
@@ -190,7 +216,7 @@ final class MissionControlWindowClose {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Fail closed rather than keeping stale buttons on screen.
             suspended = true
-            hide()
+            hide(animated: false)
             report("Session suspended: event tap disabled")
             return false
         }
@@ -220,6 +246,11 @@ final class MissionControlWindowClose {
             }
             if let target, !Self.isHovering(event.location, thumbnail: target.bounds, keepingCurrentButton: true) {
                 hide()
+                scheduleMouseMoveRefresh()
+            } else if target == nil {
+                scheduleMouseMoveRefresh()
+            } else if activeBadge?.panel.isVisible == true, pressedTarget == nil {
+                updateButtonInteraction(hovered: buttonRect.contains(event.location), pressed: false, animated: true)
             }
             return false
         case .scrollWheel:
@@ -235,7 +266,7 @@ final class MissionControlWindowClose {
                 hide()
                 return false
             }
-            guard !suspended, !busy, panel?.isVisible == true,
+            guard !suspended, !busy, activeBadge?.panel.isVisible == true,
                   buttonRect.contains(event.location), let target else {
                 // Let Mission Control own all ordinary clicks and drags.
                 windowDragInProgress = true
@@ -243,7 +274,8 @@ final class MissionControlWindowClose {
                 return false
             }
             pressedTarget = target
-            button?.highlight(true)
+            activeBadge?.button.highlight(true)
+            updateButtonInteraction(hovered: true, pressed: true, animated: true)
             return true
         case .leftMouseDragged:
             guard pressedTarget != nil else {
@@ -251,7 +283,9 @@ final class MissionControlWindowClose {
                 hide()
                 return false
             }
-            button?.highlight(buttonRect.contains(event.location))
+            let inside = buttonRect.contains(event.location)
+            activeBadge?.button.highlight(inside)
+            updateButtonInteraction(hovered: inside, pressed: inside, animated: true)
             return true
         case .leftMouseUp:
             guard let pressed = pressedTarget else {
@@ -260,18 +294,80 @@ final class MissionControlWindowClose {
                 return false
             }
             pressedTarget = nil
-            button?.highlight(false)
-            if buttonRect.contains(event.location), target == pressed { close(pressed) }
+            let inside = buttonRect.contains(event.location)
+            activeBadge?.button.highlight(false)
+            updateButtonInteraction(hovered: inside, pressed: false, animated: true)
+            if inside, target == pressed { close(pressed) }
             return true
         default:
             return false
         }
     }
 
-    private func hide() {
-        panel?.orderOut(nil)
+    private static let fadeInDuration: TimeInterval = 0.24
+    private static let fadeOutDuration: TimeInterval = 0.20
+    private static let hiddenScale: CGFloat = 0.90
+
+    private func hide(animated: Bool = true) {
         target = nil
         buttonRect = .zero
+        if !animated {
+            if let active = activeBadge {
+                activeBadge = nil
+                dismissBadge(active, animated: false)
+            }
+            let lingering = fadingBadges
+            fadingBadges.removeAll()
+            for badge in lingering {
+                dismissBadge(badge, animated: false)
+            }
+            return
+        }
+        if let active = activeBadge {
+            activeBadge = nil
+            dismissBadge(active, animated: true)
+        }
+    }
+
+    private func dismissBadge(_ badge: BadgeInstance, animated: Bool) {
+        badge.fadeGeneration &+= 1
+        let fadeID = badge.fadeGeneration
+        badge.fadeAnimation?.invalidate()
+        badge.fadeAnimation = nil
+        let shouldAnimate = animated
+            && badge.panel.isVisible
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if !shouldAnimate {
+            badge.cancelAnimations()
+            badge.panel.alphaValue = 0
+            badge.panel.orderOut(nil)
+            badge.panel.close()
+            fadingBadges.removeAll { $0 === badge }
+            return
+        }
+
+        if !fadingBadges.contains(where: { $0 === badge }) {
+            fadingBadges.append(badge)
+        }
+        let startAlpha = badge.panel.alphaValue
+        let startScale = badge.badgeView.currentFadeScale
+        let duration = max(0.06, Self.fadeOutDuration * Double(max(0, startAlpha)))
+        badge.fadeAnimation = EasedAnimation(view: badge.badgeView, duration: duration, curve: easeOutSine) { [weak self, weak badge] progress, finished in
+            guard let self, let badge, badge.fadeGeneration == fadeID else { return }
+            badge.panel.alphaValue = startAlpha * (1 - progress)
+            badge.badgeView.setFadeScale(startScale + (Self.hiddenScale - startScale) * progress)
+            if finished {
+                badge.cancelAnimations()
+                badge.panel.orderOut(nil)
+                badge.panel.close()
+                self.fadingBadges.removeAll { $0 === badge }
+            }
+        }
+    }
+
+    private func updateButtonInteraction(hovered: Bool, pressed: Bool, animated: Bool) {
+        activeBadge?.badgeView.setInteractionState(hovered: hovered, pressed: pressed, animated: animated)
     }
 
     private func refresh() {
@@ -374,7 +470,8 @@ final class MissionControlWindowClose {
         var hovered: Target?
         var nearest = CGFloat.greatestFiniteMagnitude
         for info in windows {
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+            guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  Self.isEligibleWindowLayer(layer),
                   let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != ownPID,
                   let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let raw = info[kCGWindowBounds as String] as? NSDictionary,
@@ -402,6 +499,13 @@ final class MissionControlWindowClose {
             || CGEventSource.buttonState(.combinedSessionState, button: .center)
     }
 
+    // Native Liquid Glass renders its rim, shadow, and hover lift slightly beyond layout bounds.
+    static let glassOverflowInset: CGFloat = 10
+
+    static func isEligibleWindowLayer(_ layer: Int) -> Bool {
+        layer > Int(kCGBackstopMenuLevel) && layer <= Int(CGWindowLevelForKey(.floatingWindow))
+    }
+
     static func closeButtonRect(in thumbnail: CGRect) -> CGRect {
         CGRect(x: thumbnail.minX - 16, y: thumbnail.minY - 16, width: 30, height: 30)
     }
@@ -417,13 +521,232 @@ final class MissionControlWindowClose {
         button.isBordered = false
         button.title = ""
         button.imagePosition = .imageOnly
-        button.imageScaling = .scaleProportionallyUpOrDown
-        let colors = NSImage.SymbolConfiguration(paletteColors: [.labelColor, .systemRed])
-        button.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close window")?
-            .withSymbolConfiguration(colors)
+        button.imageScaling = .scaleNone
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+        button.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close window")?
+            .withSymbolConfiguration(config)
+        button.contentTintColor = .white
         button.toolTip = "Close window"
         button.setAccessibilityLabel("Close window")
         return button
+    }
+
+    /// Circular Liquid Glass container using pure `.clear` glass at rest on
+    /// macOS 26+ and tinting bright `.systemRed` when hovered or pressed, with
+    /// hover/press feedback driven by the Mission Control event tap.
+    @MainActor
+    private final class CloseBadgeView: NSView {
+        private var glassView: NSView?
+        private var fallbackTintView: NSView?
+        private let closeButton: NSButton
+        private var isHovered = false
+        private var isPressed = false
+        private(set) var currentFadeScale: CGFloat = 1
+        private var interactionScale: CGFloat = 1
+        private var interactionAnimation: EasedAnimation?
+
+        init(button: NSButton) {
+            self.closeButton = button
+            let size = button.frame.size
+            super.init(frame: NSRect(origin: .zero, size: size))
+            wantsLayer = true
+            let radius = size.height / 2
+
+            button.frame = bounds
+            button.autoresizingMask = [.width, .height]
+            button.wantsLayer = true
+            button.layer?.shadowColor = NSColor.black.cgColor
+            button.layer?.shadowOpacity = 0.28
+            button.layer?.shadowRadius = 1.5
+            button.layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+
+            if #available(macOS 26.0, *) {
+                // Pure `.clear` Liquid Glass with no inner fill view keeps full
+                // live lensing, specular rim, and background refraction while
+                // keeping `.systemRed` bright and vivid.
+                let glass = NSGlassEffectView(frame: bounds)
+                glass.style = .clear
+                glass.cornerRadius = radius
+                if #available(macOS 27.0, *) {
+                    glass.effectIsInteractive = true
+                }
+                glass.contentView = button
+                glass.autoresizingMask = [.width, .height]
+                addSubview(glass)
+                self.glassView = glass
+            } else {
+                let material = NSVisualEffectView(frame: bounds)
+                material.material = .hudWindow
+                material.blendingMode = .behindWindow
+                material.state = .active
+                material.maskImage = NSImage(size: size, flipped: false) { rect in
+                    NSColor.black.setFill()
+                    NSBezierPath(ovalIn: rect).fill()
+                    return true
+                }
+                material.autoresizingMask = [.width, .height]
+                addSubview(material)
+
+                let tintFill = NSView(frame: bounds)
+                tintFill.autoresizingMask = [.width, .height]
+                tintFill.wantsLayer = true
+                tintFill.layer?.cornerRadius = radius
+                tintFill.layer?.masksToBounds = true
+                tintFill.layer?.borderWidth = 0.5
+                tintFill.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
+                addSubview(tintFill)
+                self.fallbackTintView = tintFill
+                addSubview(button)
+            }
+            applyColors(animated: false)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            applyColors(animated: false)
+        }
+
+        private func applyColors(animated: Bool = false) {
+            let baseRed = isPressed
+                ? (NSColor.systemRed.blended(withFraction: 0.16, of: .black) ?? .systemRed)
+                : NSColor.systemRed
+            if isPressed {
+                closeButton.contentTintColor = NSColor.white.withAlphaComponent(0.88)
+            } else if isHovered {
+                closeButton.contentTintColor = .white
+            } else {
+                closeButton.contentTintColor = .labelColor
+            }
+
+            if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
+                if isPressed {
+                    glass.tintColor = baseRed.withAlphaComponent(0.96)
+                } else if isHovered {
+                    glass.tintColor = NSColor.systemRed.withAlphaComponent(0.92)
+                } else {
+                    glass.tintColor = nil
+                }
+            } else if let fallbackTintView {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    fallbackTintView.layer?.backgroundColor = baseRed.cgColor
+                }
+                let targetAlpha: CGFloat = isPressed ? 0.94 : (isHovered ? 0.85 : 0)
+                if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.12
+                        fallbackTintView.animator().alphaValue = targetAlpha
+                    }
+                } else {
+                    fallbackTintView.alphaValue = targetAlpha
+                }
+            }
+        }
+
+        private func applyCombinedTransform() {
+            guard let layer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = Self.centeredScale(currentFadeScale * interactionScale, in: bounds)
+            CATransaction.commit()
+        }
+
+        func setFadeScale(_ scale: CGFloat) {
+            currentFadeScale = scale
+            applyCombinedTransform()
+        }
+
+        func cancelInteractionAnimation() {
+            interactionAnimation?.invalidate()
+            interactionAnimation = nil
+        }
+
+        func setInteractionState(hovered: Bool, pressed: Bool, animated: Bool) {
+            guard hovered != isHovered || pressed != isPressed || !animated else { return }
+            isHovered = hovered
+            isPressed = pressed
+            applyColors(animated: animated)
+
+            let targetScale: CGFloat = pressed ? 0.92 : (hovered ? 1.08 : 1.0)
+            cancelInteractionAnimation()
+            let shouldAnimate = animated
+                && window?.isVisible == true
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+            guard shouldAnimate else {
+                interactionScale = targetScale
+                applyCombinedTransform()
+                return
+            }
+            let startScale = interactionScale
+            let duration: TimeInterval = pressed ? 0.09 : 0.16
+            interactionAnimation = EasedAnimation(view: self, duration: duration, curve: easeOutCubic) { [weak self] progress, finished in
+                guard let self else { return }
+                self.interactionScale = startScale + (targetScale - startScale) * progress
+                self.applyCombinedTransform()
+                if finished { self.interactionAnimation = nil }
+            }
+        }
+
+        private static func centeredScale(_ scale: CGFloat, in bounds: NSRect) -> CATransform3D {
+            guard scale != 1 else { return CATransform3DIdentity }
+            let cx = bounds.midX
+            let cy = bounds.midY
+            var transform = CATransform3DMakeTranslation(cx, cy, 0)
+            transform = CATransform3DScale(transform, scale, scale, 1)
+            transform = CATransform3DTranslate(transform, -cx, -cy, 0)
+            return transform
+        }
+    }
+
+    @MainActor
+    private final class BadgeInstance {
+        let targetID: CGWindowID
+        let panel: NSPanel
+        let badgeView: CloseBadgeView
+        let button: NSButton
+        var fadeGeneration = 0
+        var fadeAnimation: EasedAnimation?
+
+        func cancelAnimations() {
+            fadeAnimation?.invalidate()
+            fadeAnimation = nil
+            badgeView.cancelInteractionAnimation()
+        }
+
+        init(targetID: CGWindowID, frame: CGRect) {
+            self.targetID = targetID
+            let panel = NSPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isReleasedWhenClosed = false
+            panel.level = .screenSaver
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = false
+            panel.animationBehavior = .none
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            // Stationary and transient are mutually exclusive. Transient
+            // windows are hidden by Mission Control even after orderFront.
+            panel.collectionBehavior = MissionControlWindowClose.overlayCollectionBehavior
+
+            let close = MissionControlWindowClose.makeCloseButton()
+            let badge = CloseBadgeView(button: close)
+            let inset = MissionControlWindowClose.glassOverflowInset
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            badge.frame = NSRect(origin: NSPoint(x: inset, y: inset), size: close.frame.size)
+            content.addSubview(badge)
+            panel.contentView = content
+
+            self.panel = panel
+            self.badgeView = badge
+            self.button = close
+        }
     }
 
     static let overlayCollectionBehavior: NSWindow.CollectionBehavior = [
@@ -435,40 +758,82 @@ final class MissionControlWindowClose {
     }
 
     private func show(_ hovered: Target) {
-        if panel == nil {
-            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            panel.isReleasedWhenClosed = false
-            panel.level = .screenSaver
-            panel.backgroundColor = .clear
-            panel.isOpaque = false
-            panel.hasShadow = false
-            panel.animationBehavior = .none
-            panel.ignoresMouseEvents = true
-            panel.hidesOnDeactivate = false
-            // Stationary and transient are mutually exclusive. Transient
-            // windows are hidden by Mission Control even after orderFront.
-            panel.collectionBehavior = Self.overlayCollectionBehavior
-            let close = Self.makeCloseButton()
-            let content = NSView(frame: close.frame)
-            content.addSubview(close)
-            panel.contentView = content
-            self.panel = panel
-            button = close
-        }
-        // Hide before retargeting so the shared panel never travels visibly
-        // between thumbnails. Only the close badge's own panel is affected.
-        if target != hovered { panel?.orderOut(nil) }
-        target = hovered
-        buttonRect = Self.closeButtonRect(in: hovered.bounds)
+        let newButtonRect = Self.closeButtonRect(in: hovered.bounds)
         let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
-        panel?.setFrame(Self.appKitRect(from: buttonRect, primaryTop: primaryTop), display: true, animate: false)
-        // A full-screen desktop closing while the badge is hidden leaves it on
-        // only one desktop, where Mission Control may not be.
-        if let panel, !panel.isVisible, DockAwayRestoreWindowToEverySpace(CGWindowID(panel.windowNumber)) {
-            report("Panel restored to every desktop")
+        let panelFrame = Self.appKitRect(from: newButtonRect, primaryTop: primaryTop)
+            .insetBy(dx: -Self.glassOverflowInset, dy: -Self.glassOverflowInset)
+
+        // Steady hover on the same visible window: only follow bounds shifts.
+        if let active = activeBadge, active.targetID == hovered.id,
+           target?.pid == hovered.pid, active.panel.isVisible {
+            target = hovered
+            buttonRect = newButtonRect
+            if active.panel.frame != panelFrame {
+                active.panel.setFrame(panelFrame, display: true, animate: false)
+            }
+            return
         }
-        panel?.orderFrontRegardless()
-        report("Panel shown for window \(hovered.id); visible=\(panel?.isVisible == true)")
+
+        // Fade the previous window's badge out in place so it never glides to the next window.
+        if let previous = activeBadge {
+            activeBadge = nil
+            dismissBadge(previous, animated: true)
+        }
+
+        let badge: BadgeInstance
+        let resumingSameWindow: Bool
+        if let reuseIndex = fadingBadges.firstIndex(where: { $0.targetID == hovered.id && $0.panel.isVisible }) {
+            badge = fadingBadges.remove(at: reuseIndex)
+            badge.fadeGeneration &+= 1
+            badge.fadeAnimation?.invalidate()
+            badge.fadeAnimation = nil
+            resumingSameWindow = true
+            if badge.panel.frame != panelFrame {
+                badge.panel.setFrame(panelFrame, display: true, animate: false)
+            }
+        } else {
+            badge = BadgeInstance(targetID: hovered.id, frame: panelFrame)
+            resumingSameWindow = false
+            // A full-screen desktop closing while the badge is hidden leaves it on
+            // only one desktop, where Mission Control may not be.
+            if DockAwayRestoreWindowToEverySpace(CGWindowID(badge.panel.windowNumber)) {
+                report("Panel restored to every desktop")
+            }
+        }
+
+        activeBadge = badge
+        target = hovered
+        buttonRect = newButtonRect
+        let pointerOver = CGEvent(source: nil).map { newButtonRect.contains($0.location) } ?? false
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            badge.cancelAnimations()
+            badge.badgeView.setFadeScale(1)
+            badge.panel.alphaValue = 1
+            updateButtonInteraction(hovered: pointerOver, pressed: false, animated: false)
+            badge.panel.orderFrontRegardless()
+        } else {
+            if !resumingSameWindow {
+                badge.panel.alphaValue = 0
+                badge.badgeView.setFadeScale(Self.hiddenScale)
+                badge.badgeView.setInteractionState(hovered: pointerOver, pressed: false, animated: false)
+                // Order front before creating EasedAnimation so CADisplayLink attaches immediately.
+                badge.panel.orderFrontRegardless()
+            } else {
+                badge.badgeView.setInteractionState(hovered: pointerOver, pressed: false, animated: true)
+            }
+            let startAlpha = resumingSameWindow ? badge.panel.alphaValue : 0
+            let startScale = resumingSameWindow ? badge.badgeView.currentFadeScale : Self.hiddenScale
+            let fadeID = badge.fadeGeneration
+            let duration = max(0.06, Self.fadeInDuration * Double(max(0, 1 - startAlpha)))
+            badge.fadeAnimation = EasedAnimation(view: badge.badgeView, duration: duration, curve: easeOutSine) { [weak badge] progress, finished in
+                guard let badge, badge.fadeGeneration == fadeID else { return }
+                badge.panel.alphaValue = startAlpha + (1 - startAlpha) * progress
+                badge.badgeView.setFadeScale(startScale + (1 - startScale) * progress)
+                if finished { badge.fadeAnimation = nil }
+            }
+        }
+        report("Panel shown for window \(hovered.id); visible=\(badge.panel.isVisible)")
     }
 
     private func close(_ target: Target) {
@@ -490,7 +855,7 @@ final class MissionControlWindowClose {
             guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return }
             suspended = true
-            hide()
+            hide(animated: false)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             return

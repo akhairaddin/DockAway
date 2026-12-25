@@ -3255,6 +3255,12 @@ final class OnboardingPrimaryButton: NSButton {
     /// Desktop app icons drawn once per app, shared by Desktop Manager and the pill.
     private var desktopTileIconCache: [String: NSImage] = [:]
     private let desktopChangeTooltip = DesktopChangeTooltip()
+    private static let keepMenuOpenOnDesktopSwitchKey = "keepMenuOpenOnDesktopSwitch"
+    private var keepMenuOpenOnDesktopSwitchRowView: DockSettingPersistenceRowView?
+    private var keepMenuOpenOnDesktopSwitch: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.keepMenuOpenOnDesktopSwitchKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.keepMenuOpenOnDesktopSwitchKey) }
+    }
     private var teleportCursorRowView: DockSettingPersistenceRowView?
     private var teleportWindowMoveRowView: DockSettingPersistenceRowView?
     private var lockSoundRowView: DockSettingPersistenceRowView?
@@ -3266,6 +3272,7 @@ final class OnboardingPrimaryButton: NSButton {
     private var menuBarBlackoutAccessItem: NSMenuItem?
     private var desktopBoxWallpaperRowView: DockSettingPersistenceRowView?
     private var rainbowAppleMenuBarRowView: DockSettingPersistenceRowView?
+    private var menuBarHoverMenusRowView: DockSettingPersistenceRowView?
     private let wallpaperAccessPrompt = WallpaperAccessPrompt()
     private let wallpaperPermissionConsentPrompt = WallpaperPermissionConsentPrompt()
     private var finderDeleteKeyRowView: DockSettingPersistenceRowView?
@@ -3298,6 +3305,7 @@ final class OnboardingPrimaryButton: NSButton {
     private let greenButtonFillController = GreenButtonFillController()
     private let menuBarBlackoutController = MenuBarBlackoutController()
     private let rainbowAppleMenuBarController = RainbowAppleMenuBarController()
+    private let menuBarHoverMenusController = MenuBarHoverMenusController()
     private let finderDeleteKeyController = FinderDeleteKeyController()
     private let forceClickMiddleClickController = ForceClickMiddleClickController()
     /// Fingers on the trackpad, as MultitouchSupport last reported them.
@@ -3308,6 +3316,7 @@ final class OnboardingPrimaryButton: NSButton {
     private let chromiumWebAppPlacementController = ChromiumWebAppPlacementController()
     private weak var chromiumWebAppPlacementRowView: DockSettingPersistenceRowView?
     private let desktopKeyboardCapture = DesktopMenuKeyboardCapture()
+    private var menuPointerLockMonitor: Any?
     private var isTeleportCursorEnabled: Bool {
         get {
             CursorTeleportPreference.isAppActivationTeleportEnabled
@@ -3614,6 +3623,7 @@ final class OnboardingPrimaryButton: NSButton {
             CursorTeleportPreference.appActivationPreferenceKey: true,
             CursorTeleportPreference.windowMovePreferenceKey: true,
             "moveCursorToSelectedDisplay": true,
+            Self.keepMenuOpenOnDesktopSwitchKey: false,
             ChromiumWebAppPlacementController.preferenceKey: true,
             DisplayListOrder.preferenceKey: DisplayListOrder.activeFirst.rawValue
         ])
@@ -4826,8 +4836,11 @@ final class OnboardingPrimaryButton: NSButton {
             automationAvailable: MissionControlSpaceAutomation.isAvailable
         )
         let maxDesktopColumns = DockAwayDesktopCreationAvailable() ? 5 : 4
-        let initialBoxes = initialDesktopCount + (canAddInitial ? 1 : 0)
-        let initialTilesWidth = (maxDesktopColumns >= 5 && initialBoxes >= 5) ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth
+        let initialTilesWidth = DesktopTilesView.requiresWideRow(
+            desktopCount: initialDesktopCount,
+            showsAddButton: canAddInitial,
+            maxColumns: maxDesktopColumns
+        ) ? DesktopTilesView.wideRowWidth : DesktopTilesView.compactRowWidth
         let tiles = DesktopDisplaySectionsView(frame: NSRect(x: 0, y: 0, width: initialTilesWidth, height: 0))
         tiles.onSelect = { [weak self] identifier in self?.selectDesktop(identifier) }
         tiles.onAdd = { [weak self] displayID in self?.addDesktop(on: displayID) }
@@ -5327,6 +5340,26 @@ final class OnboardingPrimaryButton: NSButton {
         managerPointerRow.autoresizingMask = [.width]
         managerPointerItem.view = managerPointerRow
 
+        let keepMenuOpenTitle = "Keep Menu Open on Desktop Switch"
+        let keepMenuOpenItem = NSMenuItem(title: keepMenuOpenTitle, action: nil, keyEquivalent: "")
+        let keepMenuOpenRow = DockSettingPersistenceRowView(
+            title: keepMenuOpenTitle,
+            isOn: keepMenuOpenOnDesktopSwitch,
+            width: settingsRowWidth,
+            leadingInset: 12, trailingInset: 7, titleLeadingAdjustment: 2,
+            indicatorSize: 14,
+            helpHeading: keepMenuOpenTitle,
+            helpTextProvider: {
+                "Reopens the DockAway menu automatically after you switch to another desktop in Desktop Manager.\n\n• Off by default: the menu closes as soon as you land on the desktop you chose.\n• Turn this on if you frequently hop across multiple desktops in a row."
+            }
+        ) { [weak self] enabled in
+            self?.keepMenuOpenOnDesktopSwitch = enabled
+            self?.keepMenuOpenOnDesktopSwitchRowView?.setOn(enabled)
+        }
+        keepMenuOpenRow.autoresizingMask = [.width]
+        keepMenuOpenItem.view = keepMenuOpenRow
+        self.keepMenuOpenOnDesktopSwitchRowView = keepMenuOpenRow
+
         let boxWallpaperTitle = "Show Wallpaper in Desktop Boxes"
         let boxWallpaperItem = NSMenuItem(title: boxWallpaperTitle, action: nil, keyEquivalent: "")
         let boxWallpaperRow = DockSettingPersistenceRowView(
@@ -5508,6 +5541,7 @@ final class OnboardingPrimaryButton: NSButton {
         dockAwaySettingsMenu.addItem(keyboardNavItem)
         dockAwaySettingsMenu.addItem(boxWallpaperItem)
         dockAwaySettingsMenu.addItem(managerPointerItem)
+        dockAwaySettingsMenu.addItem(keepMenuOpenItem)
         dockAwaySettingsMenu.addItem(wideMenuSeparator(width: settingsRowWidth, leadingInset: 14, trailingInset: 14))
 
         let teleportCursorItem = NSMenuItem(title: "Teleport Pointer to Dock Icon's Window", action: nil, keyEquivalent: "")
@@ -5728,7 +5762,6 @@ final class OnboardingPrimaryButton: NSButton {
         focusOnHoverMenu.addItem(focusBlacklistItem)
 
         focusOnHoverItem.submenu = focusOnHoverMenu
-        dockAwaySettingsMenu.addItem(focusOnHoverItem)
 
         let displayOrderItem = NSMenuItem(title: "List Active Display on Top", action: nil, keyEquivalent: "")
         displayOrderItem.view = SubmenuLabelView.displayOrder()
@@ -5823,7 +5856,6 @@ final class OnboardingPrimaryButton: NSButton {
 
         self.displayOrderMenu = displayOrderMenu
         displayOrderItem.submenu = displayOrderMenu
-        dockAwaySettingsMenu.addItem(displayOrderItem)
         refreshDisplayOrderMenu()
 
         let desktopIndicatorAppearanceItem = NSMenuItem(title: "Menu Bar Indicator", action: nil, keyEquivalent: "")
@@ -6247,7 +6279,9 @@ final class OnboardingPrimaryButton: NSButton {
         missionControlMenu.addItem(keyboardItem)
         missionControlItem.submenu = missionControlMenu
         dockAwaySettingsMenu.addItem(desktopIndicatorAppearanceItem)
+        dockAwaySettingsMenu.addItem(displayOrderItem)
         dockAwaySettingsMenu.addItem(missionControlItem)
+        dockAwaySettingsMenu.addItem(focusOnHoverItem)
 
         let extrasItem = NSMenuItem(title: "Extras", action: nil, keyEquivalent: "")
         extrasItem.view = DockAwayMenuRowView(
@@ -6618,6 +6652,30 @@ final class OnboardingPrimaryButton: NSButton {
         self.rainbowAppleMenuBarRowView = rainbowAppleMenuBarRow
         extrasMenu.addItem(rainbowAppleMenuBarItem)
 
+        if menuBarHoverMenusController.isAvailable {
+            let menuBarHoverMenusTitle = "Hide App Menus Until Hover"
+            let menuBarHoverMenusItem = NSMenuItem(title: menuBarHoverMenusTitle, action: nil, keyEquivalent: "")
+            let menuBarHoverMenusRow = DockSettingPersistenceRowView(
+                title: menuBarHoverMenusTitle,
+                isOn: menuBarHoverMenusController.isEnabled,
+                width: settingsRowWidth,
+                leadingInset: 18,
+                trailingInset: 12,
+                titleLeadingAdjustment: 1,
+                indicatorSize: 16,
+                helpHeading: menuBarHoverMenusTitle,
+                helpTextProvider: {
+                    "Hides the left-side application menus (File, Edit, View, and so on) until you move your pointer over the menu bar, like on iPadOS.\n\n• Mirrors macOS's built-in menu bar hover setting and updates right away.\n• Stays in effect even if you pause or quit DockAway."
+                }
+            ) { [weak self] enabled in
+                self?.setMenuBarHoverMenusEnabled(enabled)
+            }
+            menuBarHoverMenusRow.autoresizingMask = [.width]
+            menuBarHoverMenusItem.view = menuBarHoverMenusRow
+            self.menuBarHoverMenusRowView = menuBarHoverMenusRow
+            extrasMenu.addItem(menuBarHoverMenusItem)
+        }
+
         extrasMenu.addItem(mutedSoundItem)
 
         // Wide enough for the longest title, so every row's help button
@@ -6790,9 +6848,28 @@ final class OnboardingPrimaryButton: NSButton {
     private func toggleStatusMenuFromShortcut() {
         guard !isQuitting else { return }
         if statusMenuIsOpen {
+            pendingDesktopMenuRestoreGeneration = nil
+            dockAwayDebugLog("⌨️ Open-menu shortcut: closing open menu")
             statusItem?.menu?.cancelTracking()
         } else {
-            statusItem?.button?.performClick(nil)
+            openStatusMenuFromShortcut()
+        }
+    }
+
+    private func openStatusMenuFromShortcut() {
+        guard !isQuitting, statusItem?.menu != nil else { return }
+        desktopMenuRestoreGeneration &+= 1
+        let generation = desktopMenuRestoreGeneration
+        pendingDesktopMenuRestoreGeneration = generation
+        dockAwayDebugLog("⌨️ Open-menu shortcut: opening menu (switching=\(desktopSwitcher.isSwitching), creation=\(desktopCreationInProgress))")
+        statusItem?.button?.performClick(nil)
+        // menuWillOpen clears pendingDesktopMenuRestoreGeneration synchronously
+        // when AppKit accepts performClick. Right after a Space switch, AppKit
+        // can silently ignore the first click while the destination menu bar
+        // settles, so retry briefly until the menu opens.
+        if pendingDesktopMenuRestoreGeneration == generation {
+            dockAwayDebugLog("⌨️ Open-menu shortcut: AppKit ignored immediate performClick; retrying")
+            attemptDesktopMenuRestore(generation: generation, attemptsRemaining: 25)
         }
     }
 
@@ -7283,6 +7360,12 @@ final class OnboardingPrimaryButton: NSButton {
         extrasDidChange()
     }
 
+    private func setMenuBarHoverMenusEnabled(_ enabled: Bool) {
+        _ = menuBarHoverMenusController.setEnabled(enabled)
+        menuBarHoverMenusRowView?.setOn(menuBarHoverMenusController.isEnabled)
+        extrasDidChange()
+    }
+
     private func refreshMenuBarBlackoutAccessRow() {
         menuBarBlackoutAccessItem?.isHidden = menuBarBlackoutController.blockedWallpaper == nil
     }
@@ -7461,6 +7544,17 @@ final class OnboardingPrimaryButton: NSButton {
                                  setOn: { [weak self] in self?.setMutedSoundIconEnabled($0) })
             )
         ]
+        if menuBarHoverMenusController.isAvailable, let insertIndex = options.lastIndex(where: { $0.title == "Classic Rainbow Apple Logo" }) {
+            options.insert(
+                OnboardingExtrasOption(
+                    title: "Hide App Menus Until Hover",
+                    detail: "Hides app menus (File, Edit, View) until you hover the menu bar",
+                    control: .toggle(isOn: { [weak self] in self?.menuBarHoverMenusController.isEnabled ?? false },
+                                     setOn: { [weak self] in self?.setMenuBarHoverMenusEnabled($0) })
+                ),
+                at: insertIndex + 1
+            )
+        }
         return options
     }
 
@@ -7475,6 +7569,7 @@ final class OnboardingPrimaryButton: NSButton {
     private func refreshDockAwaySettingsMenu() {
         desktopManagerRowView?.setOn(isDesktopManagerEnabled)
         refreshDesktopChangeTooltipMenu()
+        keepMenuOpenOnDesktopSwitchRowView?.setOn(keepMenuOpenOnDesktopSwitch)
         teleportCursorRowView?.setOn(isTeleportCursorEnabled)
         teleportWindowMoveRowView?.setOn(isTeleportWindowMoveEnabled)
         lockSoundRowView?.setOn(UserDefaults.standard.bool(forKey: LockscreenSoundPlayer.Event.lock.preferenceKey))
@@ -7508,6 +7603,7 @@ final class OnboardingPrimaryButton: NSButton {
         rainbowAppleMenuBarRowView?.setOn(
             UserDefaults.standard.bool(forKey: RainbowAppleMenuBarController.preferenceKey)
         )
+        menuBarHoverMenusRowView?.setOn(menuBarHoverMenusController.isEnabled)
         refreshFocusOnHoverMenu()
         chromiumWebAppPlacementRowView?.setOn(
             ChromiumWebAppPlacementController.isEnabled
@@ -9474,6 +9570,7 @@ final class OnboardingPrimaryButton: NSButton {
         rainbowAppleMenuBarController.setEnabled(
             running && defaults.bool(forKey: RainbowAppleMenuBarController.preferenceKey)
         )
+        menuBarHoverMenusRowView?.setOn(menuBarHoverMenusController.isEnabled)
 
         if running {
             if defaults.bool(forKey: MutedVolumeMenuBarController.preferenceKey) {
@@ -9944,6 +10041,7 @@ final class OnboardingPrimaryButton: NSButton {
         }
         let shouldMoveCursor = crossesDisplays && (UserDefaults.standard.object(forKey: "moveCursorToSelectedDisplay") as? Bool ?? true)
         let bridgedAvailable = DockAwayBridgedSpaceOperationsAvailable()
+        let instantSwipeAvailable = !bridgedAvailable && DockAwayInstantSwipeGestureAvailable()
         if !bridgedAvailable,
            crossesDisplays,
            shouldMoveCursor,
@@ -9957,6 +10055,7 @@ final class OnboardingPrimaryButton: NSButton {
         }
         // Prevent menuDidClose from reactivating the previous application on the old desktop,
         // which triggers an incomplete macOS slide animation back to the origin space.
+        let shouldRestoreMenu = statusMenuIsOpen && keepMenuOpenOnDesktopSwitch
         settingsMenuPreviousApplication = nil
         focusOnHoverController.beginSpaceTransition()
         statusItem.menu?.cancelTracking()
@@ -9971,7 +10070,11 @@ final class OnboardingPrimaryButton: NSButton {
             await Task.detached(priority: .userInitiated) {
                 DockAwayJumpToDesktop(target, current)
             }.value
-        }, missionControlFallback: (!bridgedAvailable && MissionControlSpaceAutomation.isAvailable) ? { [weak self] target in
+        }, instantSwipe: instantSwipeAvailable ? { moveRight in
+            await Task.detached(priority: .userInitiated) {
+                DockAwayPostInstantSpaceSwipe(moveRight, DesktopSwitcher.eventTag)
+            }.value
+        } : nil, missionControlFallback: (!bridgedAvailable && MissionControlSpaceAutomation.isAvailable) ? { [weak self] target in
             guard let self, !self.isQuitting else { return false }
             self.dockWatcher?.suppressMissionControlAssistants = true
             let switched = await Task.detached(priority: .userInitiated) {
@@ -10005,7 +10108,10 @@ final class OnboardingPrimaryButton: NSButton {
             }
             self.dockWatcher?.refreshStatus()
             self.refreshDesktopTiles()
-            if case .failed(let message) = outcome {
+            if outcome == .arrived, shouldRestoreMenu {
+                self.pendingRestoredKeyboardSpaceID = identifier
+                self.restoreMenuAfterDesktopRemoval(true, initialDelay: (bridgedAvailable || instantSwipeAvailable) ? 0.06 : 0.15)
+            } else if case .failed(let message) = outcome {
                 let alert = NSAlert()
                 alert.messageText = "Desktop switching stopped"
                 alert.informativeText = message
@@ -10015,23 +10121,24 @@ final class OnboardingPrimaryButton: NSButton {
         })
     }
 
-    private func restoreMenuAfterDesktopRemoval(_ requested: Bool) {
+    private func restoreMenuAfterDesktopRemoval(_ requested: Bool, initialDelay: TimeInterval = 0.04) {
         guard requested else { return }
         desktopMenuRestoreGeneration &+= 1
         let generation = desktopMenuRestoreGeneration
         pendingDesktopMenuRestoreGeneration = generation
-        attemptDesktopMenuRestore(generation: generation, attemptsRemaining: 12)
+        attemptDesktopMenuRestore(generation: generation, attemptsRemaining: 25, delay: initialDelay)
     }
 
-    private func attemptDesktopMenuRestore(generation: UInt, attemptsRemaining: Int) {
+    private func attemptDesktopMenuRestore(generation: UInt, attemptsRemaining: Int, delay: TimeInterval = 0.04) {
         guard attemptsRemaining > 0 else {
             if pendingDesktopMenuRestoreGeneration == generation {
+                dockAwayDebugLog("⚠️ Menu open retry exhausted without AppKit opening the status menu")
                 pendingDesktopMenuRestoreGeneration = nil
                 pendingRestoredKeyboardSpaceID = nil
             }
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.isQuitting,
                   self.pendingDesktopMenuRestoreGeneration == generation,
                   self.statusItem?.menu != nil else { return }
@@ -12812,6 +12919,69 @@ extension AppDelegate: NSMenuDelegate {
         }
     }
 
+    private func dismissOpenSubmenusAndClearMenuHighlight() {
+        guard let rootMenu = statusItem?.menu else { return }
+        for item in rootMenu.items {
+            if let row = item.view as? DockAwayMenuRowView {
+                row.clearHoverState()
+            } else if let row = item.view as? DockSettingResetControlsRowView {
+                row.clearHover()
+            }
+        }
+        DesktopMenuKeyboardCapture.dismissOpenSubmenusAndHighlight(in: rootMenu)
+    }
+
+    private func installMenuPointerLockMonitor() {
+        removeMenuPointerLockMonitor()
+        let events: NSEvent.EventTypeMask = [
+            .mouseMoved, .mouseEntered, .mouseExited,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown
+        ]
+        menuPointerLockMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.statusMenuIsOpen, let tilesView = self.desktopTilesView else { return false }
+                switch event.type {
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                    tilesView.unlockPointerHover()
+                    return false
+                case .mouseMoved, .mouseEntered, .mouseExited:
+                    return !tilesView.allowPointerHover(
+                        atScreenPoint: NSEvent.mouseLocation,
+                        fromUserPointerEvent: true
+                    )
+                default:
+                    return false
+                }
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeMenuPointerLockMonitor() {
+        if let monitor = menuPointerLockMonitor {
+            NSEvent.removeMonitor(monitor)
+            menuPointerLockMonitor = nil
+        }
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        guard statusMenuIsOpen,
+              menu === statusItem.menu,
+              item != nil,
+              let tilesView = desktopTilesView else { return }
+        if !tilesView.allowPointerHover(atScreenPoint: NSEvent.mouseLocation, fromUserPointerEvent: true) {
+            RunLoop.main.perform(inModes: [.eventTracking, .default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.statusMenuIsOpen,
+                          let tilesView = self.desktopTilesView,
+                          !tilesView.allowPointerHover(fromUserPointerEvent: false) else { return }
+                    self.dismissOpenSubmenusAndClearMenuHighlight()
+                }
+            }
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if statusMenuIsOpen && menu !== statusItem.menu {
             desktopKeyboardCapture.setSubmenu(menu, isOpen: true)
@@ -12864,13 +13034,19 @@ extension AppDelegate: NSMenuDelegate {
 #endif
             desktopInteractionTrace("status menu opening")
             statusMenuIsOpen = true
+            installMenuPointerLockMonitor()
             if KeyboardNavigationPreferences.isEnabled && isDesktopManagerEnabled {
                 let captured = desktopKeyboardCapture.start(action: { [weak self] key in
                     guard let self, self.statusMenuIsOpen else { return }
                     if key == 53 {
                         self.statusItem.menu?.cancelTracking()
                     } else {
-                        if KeyboardNavigationPreferences.current.closeKeyCodes.contains(Int64(key)) {
+                        let prefs = KeyboardNavigationPreferences.current
+                        if prefs.directionalKeyCodes.contains(Int64(key)) {
+                            self.desktopTilesView?.lockPointerForKeyboardNavigation(at: NSEvent.mouseLocation)
+                            self.dismissOpenSubmenusAndClearMenuHighlight()
+                        }
+                        if prefs.closeKeyCodes.contains(Int64(key)) {
                             // A press starting on + is navigation only, including
                             // autorepeats. A fresh press may delete the desktop.
                             self.closePressOnlyMovesFocus = false
@@ -12880,7 +13056,7 @@ extension AppDelegate: NSMenuDelegate {
                             self.continuousDeleteCount = 1
                             self.continuousActionStart = CACurrentMediaTime()
                         }
-                        if KeyboardNavigationPreferences.current.selectKeyCodes.contains(Int64(key)) {
+                        if prefs.selectKeyCodes.contains(Int64(key)) {
                             self.continuousAddCount = 1
                             self.continuousActionStart = CACurrentMediaTime()
                         }
@@ -12897,6 +13073,10 @@ extension AppDelegate: NSMenuDelegate {
                     self?.handleRepeatCloseKey()
                 }, onRepeatSelectKey: { [weak self] _ in
                     self?.handleRepeatSelectKey()
+                }, dismissSubmenusAction: { [weak self] in
+                    guard let self, self.statusMenuIsOpen else { return }
+                    self.desktopTilesView?.lockPointerForKeyboardNavigation(at: NSEvent.mouseLocation)
+                    self.dismissOpenSubmenusAndClearMenuHighlight()
                 })
                 if !captured { dockAwayDebugLog("Desktop Manager keyboard capture unavailable; check Accessibility access") }
             }
@@ -12907,6 +13087,8 @@ extension AppDelegate: NSMenuDelegate {
                 if desktopKeyboardCapture.isCloseKeyHeld {
                     scheduleContinuousDeleteIfNeeded()
                 }
+            } else if isDesktopManagerEnabled {
+                desktopTilesView?.focusCurrentDesktop()
             }
             closeStartedPopover()
             dockWatcher?.refreshStatus()
@@ -12972,6 +13154,7 @@ extension AppDelegate: NSMenuDelegate {
                 previousApplication.activate(options: [])
             }
             desktopKeyboardCapture.stop()
+            removeMenuPointerLockMonitor()
             cancelContinuousDelete()
             cancelContinuousAdd()
             if pendingDesktopMenuRestoreGeneration == nil && pendingRestoredKeyboardSpaceID == nil {

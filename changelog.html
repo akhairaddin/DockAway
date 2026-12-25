@@ -9,18 +9,24 @@
     </style>
 </head>
 <body>
-    <h3>Version 2.2 <span style="font-weight: normal;">(Unreleased)</span></h3>
+    <h3>Version 2.2 <span style="font-weight: normal;">(12-25-26)</span></h3>
     <h4>New Features</h4>
     <ul>
-        <li>None</li>
+        <li><b>Hide App Menus Until Hover (macOS 27+):</b> A new option in "Extras" (and setup) mirrors macOS 27's hover preference to hide left-side app menus (File, Edit, View, etc.) until you hover over the menu bar, updating live without extra permissions and staying active even when DockAway is paused or quit.</li>
+        <li><b>Keep Menu Open on Desktop Switch:</b> A new setting in "DockAway Settings" (off by default) lets the DockAway menu stay open after switching desktops so you can hop between them without reopening it.</li>
     </ul>
     <h4>Improvements</h4>
     <ul>
-        <li><b>Updated Sparkle:</b> Updated to Sparkle 2.11.0, adding updater security hardening (including requiring user interaction before opening links and stricter update bundle checks), automatic app activation when checking for updates from the menu bar, and updated Japanese and Brazilian Portuguese translations.</li>
+        <li><b>Instant Desktop Switching on macOS 27.3+:</b> Switching desktops from "Desktop Manager" on macOS 27.3+ now snaps straight to your chosen desktop without macOS's swipe animation, restoring the instant switching feel from earlier macOS versions.</li>
+        <li><b>Liquid Glass Close Buttons &amp; Smoother 120 Hz Fades:</b> Close buttons in Mission Control and "Desktop Manager" now use clear Liquid Glass on macOS 26+ that tints red on hover and fades smoothly in place at up to 120 Hz instead of gliding between windows or desktops.</li>
+        <li><b>Smoother Desktop Manager Keyboard &amp; Hover Navigation:</b> Hovering across gaps between desktop boxes no longer bounces focus back, and pressing arrow or WASD keys takes priority over a parked pointer by closing open submenus like "Dock Settings" and hiding stale tooltips until you move the mouse or click.</li>
+        <li><b>Cleaner Desktop Box Highlight &amp; First-Row "+" Layout:</b> Opening the DockAway menu now highlights the current desktop with a single outline, and on macOS 27.3+'s 4-column grid the "+" button shares the first row with up to four desktops before wrapping to row two.</li>
+        <li><b>Updated Sparkle:</b> Updated to Sparkle 2.11.1</li>
+        <li><b>Reordered DockAway Settings Submenus:</b> Moved "Menu Bar Indicator" first and "Focus on Hover" fourth in "DockAway Settings".</li>
     </ul>
     <h4>Bug Fixes</h4>
     <ul>
-        <li>None</li>
+        <li><b>Mission Control Close Button &amp; Shortcuts for More Apps (Including Claude):</b> Regular app windows that sit slightly below or above the standard window layer, such as Claude Desktop and floating windows, now show the Mission Control close button and respond to Mission Control shortcuts.</li>
     </ul>
 
     <h3>Version 2.1.9 <span style="font-weight: normal;">(12-17-26)</span></h3>

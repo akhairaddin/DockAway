@@ -12,6 +12,8 @@ final class DesktopMenuKeyboardCapture {
     var isSuspended: Bool { !openSubmenus.isEmpty }
     private var action: ((UInt16) -> Void)?
     private var closeAction: (() -> Void)?
+    private var dismissSubmenusAction: (() -> Void)?
+    private var isDismissingSubmenus = false
     var onCloseKeyUp: ((UInt16) -> Void)?
     var onSelectKeyUp: ((UInt16) -> Void)?
     var onRepeatCloseKey: ((UInt16) -> Void)?
@@ -41,6 +43,7 @@ final class DesktopMenuKeyboardCapture {
         if isOpen { openSubmenus.insert(ObjectIdentifier(menu)) }
         else { openSubmenus.remove(ObjectIdentifier(menu)) }
         guard isSuspended != wasSuspended else { return }
+        guard !isDismissingSubmenus else { return }
         // Never resume a held create/delete gesture after a submenu has had focus.
         releaseHeldKeys()
     }
@@ -63,6 +66,7 @@ final class DesktopMenuKeyboardCapture {
         onSelectKeyUp: ((UInt16) -> Void)? = nil,
         onRepeatCloseKey: ((UInt16) -> Void)? = nil,
         onRepeatSelectKey: ((UInt16) -> Void)? = nil,
+        dismissSubmenusAction: (() -> Void)? = nil,
         installsTap: Bool = true
     ) -> Bool {
         stop()
@@ -72,6 +76,7 @@ final class DesktopMenuKeyboardCapture {
         self.onSelectKeyUp = onSelectKeyUp
         self.onRepeatCloseKey = onRepeatCloseKey
         self.onRepeatSelectKey = onRepeatSelectKey
+        self.dismissSubmenusAction = dismissSubmenusAction
         // Tests drive handle(_:_:) directly instead of installing a real tap.
         guard installsTap else { return true }
         guard let tap = EventTap(
@@ -81,6 +86,7 @@ final class DesktopMenuKeyboardCapture {
         ) else {
             self.action = nil
             self.closeAction = nil
+            self.dismissSubmenusAction = nil
             return false
         }
         self.tap = tap
@@ -90,8 +96,10 @@ final class DesktopMenuKeyboardCapture {
     func stop() {
         generation += 1
         openSubmenus.removeAll()
+        isDismissingSubmenus = false
         action = nil
         closeAction = nil
+        dismissSubmenusAction = nil
         onCloseKeyUp = nil
         onSelectKeyUp = nil
         onRepeatCloseKey = nil
@@ -110,9 +118,34 @@ final class DesktopMenuKeyboardCapture {
             releaseHeldKeys()
             return false
         }
-        guard !isSuspended, !DockSettingKeyRebindRowView.isRecording else { return false }
+        guard !DockSettingKeyRebindRowView.isRecording else { return false }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         let prefs = KeyboardNavigationPreferences.current
+        if type == .keyUp {
+            if !isSuspended {
+                if prefs.closeKeyCodes.contains(key) {
+                    heldCloseKey = nil
+                    onCloseKeyUp?(UInt16(key))
+                }
+                if prefs.selectKeyCodes.contains(key) {
+                    heldSelectKey = nil
+                    onSelectKeyUp?(UInt16(key))
+                }
+            }
+            return pressedKeys.remove(key) != nil
+        }
+        if isSuspended {
+            guard type == .keyDown,
+                  action != nil,
+                  dismissSubmenusAction != nil,
+                  prefs.directionalKeyCodes.contains(key),
+                  event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty else {
+                return false
+            }
+            pressedKeys.insert(key)
+            deliverDismissingSubmenus(key)
+            return true
+        }
         if type == .flagsChanged,
            DockSettingKeyRebindRowView.isStandaloneOptionKey(UInt16(key)) {
             guard action != nil, prefs.allKeyCodes.contains(key) else { return false }
@@ -125,17 +158,6 @@ final class DesktopMenuKeyboardCapture {
             guard pressedKeys.remove(key) != nil else { return false }
             deliver(key)
             return true
-        }
-        if type == .keyUp {
-            if prefs.closeKeyCodes.contains(key) {
-                heldCloseKey = nil
-                onCloseKeyUp?(UInt16(key))
-            }
-            if prefs.selectKeyCodes.contains(key) {
-                heldSelectKey = nil
-                onSelectKeyUp?(UInt16(key))
-            }
-            return pressedKeys.remove(key) != nil
         }
         guard type == .keyDown, action != nil else { return false }
 
@@ -239,6 +261,66 @@ final class DesktopMenuKeyboardCapture {
                 self.action?(UInt16(key))
             }
         }
+    }
+
+    private func deliverDismissingSubmenus(_ key: Int64) {
+        let request = generation
+        RunLoop.main.perform(inModes: [.eventTracking, .default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == request,
+                      !DockSettingKeyRebindRowView.isRecording else { return }
+                if self.isSuspended {
+                    self.isDismissingSubmenus = true
+                    self.dismissSubmenusAction?()
+                    self.openSubmenus.removeAll()
+                    self.isDismissingSubmenus = false
+                }
+                self.action?(UInt16(key))
+            }
+        }
+    }
+
+    /// Dismisses any open submenu(s) attached to `rootMenu` without ending
+    /// root menu tracking, clears row highlight and pending submenu-open
+    /// timers, and restores key focus to the root menu.
+    static func dismissOpenSubmenusAndHighlight(in rootMenu: NSMenu) {
+        typealias ObjectGetter = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+        typealias VoidCall = @convention(c) (AnyObject, Selector) -> Void
+        typealias BoolCall = @convention(c) (AnyObject, Selector, Bool) -> Void
+
+        func getObject(_ target: AnyObject, _ selectorName: String) -> AnyObject? {
+            let selector = NSSelectorFromString(selectorName)
+            guard target.responds(to: selector),
+                  let cls = object_getClass(target),
+                  let imp = class_getMethodImplementation(cls, selector) else { return nil }
+            return unsafeBitCast(imp, to: ObjectGetter.self)(target, selector)?.takeUnretainedValue()
+        }
+
+        func callVoid(_ target: AnyObject, _ selectorName: String) {
+            let selector = NSSelectorFromString(selectorName)
+            guard target.responds(to: selector),
+                  let cls = object_getClass(target),
+                  let imp = class_getMethodImplementation(cls, selector) else { return }
+            unsafeBitCast(imp, to: VoidCall.self)(target, selector)
+        }
+
+        func callBool(_ target: AnyObject, _ selectorName: String, _ value: Bool) {
+            let selector = NSSelectorFromString(selectorName)
+            guard target.responds(to: selector),
+                  let cls = object_getClass(target),
+                  let imp = class_getMethodImplementation(cls, selector) else { return }
+            unsafeBitCast(imp, to: BoolCall.self)(target, selector, value)
+        }
+
+        guard let impl = getObject(rootMenu, "_menuImplIfExists") else { return }
+        callVoid(impl, "_stopDelay")
+        if let session = getObject(impl, "trackingSession") {
+            callVoid(session, "_cancelPredictiveTracking")
+            callVoid(session, "_invalidateClassicTrackingTimer")
+        }
+        callBool(impl, "dismissSubmenuAnimated:", false)
+        callVoid(impl, "unhighlightItemIfNeeded")
+        callVoid(impl, "becomeKeyIfNeeded")
     }
 }
 
