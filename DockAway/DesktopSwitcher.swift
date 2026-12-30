@@ -814,6 +814,13 @@ final class DesktopWallpaperThumbnails {
         storeCheckedAt = -1
     }
 
+    nonisolated static func deliverOnMainRunLoop(_ work: @escaping @MainActor () -> Void) {
+        RunLoop.main.perform(inModes: [.default, .eventTracking]) {
+            MainActor.assumeIsolated { work() }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
     /// Triggers an immediate off-main-thread thumbnail read for the current
     /// desktop on each display so macOS presents any needed folder permission
     /// prompt right after the person clicks Proceed.
@@ -830,20 +837,18 @@ final class DesktopWallpaperThumbnails {
             DispatchQueue.global(qos: .utility).async {
                 let image = Self.thumbnail(at: readableURL)
                 let thumbnail = Thumbnail(image: image, blurred: image.flatMap(Self.blurred))
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        let provider = DesktopWallpaperThumbnails.shared
-                        provider.loading.remove(key)
-                        guard let image = thumbnail.image, let blurred = thumbnail.blurred else {
-                            provider.failed.insert(key)
-                            return
-                        }
-                        if provider.thumbnails.count >= 16 { provider.thumbnails.removeAll() }
-                        provider.thumbnails[key] = DesktopWallpaperPreview(
-                            plain: NSImage(cgImage: image, size: .zero),
-                            blurred: NSImage(cgImage: blurred, size: .zero))
-                        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+                Self.deliverOnMainRunLoop {
+                    let provider = DesktopWallpaperThumbnails.shared
+                    provider.loading.remove(key)
+                    guard let image = thumbnail.image, let blurred = thumbnail.blurred else {
+                        provider.failed.insert(key)
+                        return
                     }
+                    if provider.thumbnails.count >= 16 { provider.thumbnails.removeAll() }
+                    provider.thumbnails[key] = DesktopWallpaperPreview(
+                        plain: NSImage(cgImage: image, size: .zero),
+                        blurred: NSImage(cgImage: blurred, size: .zero))
+                    NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
                 }
             }
         }
@@ -872,20 +877,18 @@ final class DesktopWallpaperThumbnails {
         DispatchQueue.global(qos: .utility).async {
             let image = Self.thumbnail(at: url)
             let thumbnail = Thumbnail(image: image, blurred: image.flatMap(Self.blurred))
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    let provider = DesktopWallpaperThumbnails.shared
-                    provider.loading.remove(key)
-                    guard let image = thumbnail.image, let blurred = thumbnail.blurred else {
-                        provider.failed.insert(key)
-                        return
-                    }
-                    if provider.thumbnails.count >= 16 { provider.thumbnails.removeAll() }
-                    provider.thumbnails[key] = DesktopWallpaperPreview(
-                        plain: NSImage(cgImage: image, size: .zero),
-                        blurred: NSImage(cgImage: blurred, size: .zero))
-                    NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            Self.deliverOnMainRunLoop {
+                let provider = DesktopWallpaperThumbnails.shared
+                provider.loading.remove(key)
+                guard let image = thumbnail.image, let blurred = thumbnail.blurred else {
+                    provider.failed.insert(key)
+                    return
                 }
+                if provider.thumbnails.count >= 16 { provider.thumbnails.removeAll() }
+                provider.thumbnails[key] = DesktopWallpaperPreview(
+                    plain: NSImage(cgImage: image, size: .zero),
+                    blurred: NSImage(cgImage: blurred, size: .zero))
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
             }
         }
         return nil
@@ -971,17 +974,15 @@ final class DesktopWallpaperThumbnails {
                 try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
             }
             let loaded = Store(root: root)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    let provider = DesktopWallpaperThumbnails.shared
-                    provider.storeLoading = false
-                    provider.storeRead = true
-                    provider.storeModified = modified
-                    provider.store = loaded.root
-                    provider.recentURLs.removeAll()
-                    guard loaded.root != nil else { return }
-                    NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
-                }
+            Self.deliverOnMainRunLoop {
+                let provider = DesktopWallpaperThumbnails.shared
+                provider.storeLoading = false
+                provider.storeRead = true
+                provider.storeModified = modified
+                provider.store = loaded.root
+                provider.recentURLs.removeAll()
+                guard loaded.root != nil else { return }
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
             }
         }
     }

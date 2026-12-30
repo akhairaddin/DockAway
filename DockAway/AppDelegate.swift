@@ -3265,7 +3265,9 @@ final class OnboardingPrimaryButton: NSButton {
     private var pendingSwipeEndRefreshWorkItem: DispatchWorkItem?
     private var desktopTilesMenuItem: NSMenuItem?
     private var desktopTileSnapshot: DesktopSelectionSnapshot?
-    private var desktopIconRefreshTask: Task<Void, Never>?
+    private var desktopIconRefreshGeneration: UInt = 0
+    private var desktopIconRefreshTimer: Timer?
+    private var desktopMenuRestoreTimer: Timer?
     private var desktopMenuRestoreGeneration: UInt = 0
     private var pendingDesktopMenuRestoreGeneration: UInt?
     private var pendingRestoredKeyboardSpaceID: UInt64?
@@ -7163,8 +7165,7 @@ final class OnboardingPrimaryButton: NSButton {
                 }
             })
         } else {
-            desktopIconRefreshTask?.cancel()
-            desktopIconRefreshTask = nil
+            stopDesktopIconRefresh()
             desktopTilesView?.cancelActiveDrag(animated: false)
 
             desktopTilesView?.animateVisibility(expand: false, animated: shouldAnimate, onFrame: { [weak self] in
@@ -7193,6 +7194,8 @@ final class OnboardingPrimaryButton: NSButton {
         guard !isQuitting else { return }
         if statusMenuIsOpen {
             pendingDesktopMenuRestoreGeneration = nil
+            desktopMenuRestoreTimer?.invalidate()
+            desktopMenuRestoreTimer = nil
             dockAwayDebugLog("⌨️ Open-menu shortcut: closing open menu")
             statusItem?.menu?.cancelTracking()
         } else {
@@ -10141,36 +10144,71 @@ final class OnboardingPrimaryButton: NSButton {
         }
     }
 
+    private func stopDesktopIconRefresh() {
+        desktopIconRefreshGeneration &+= 1
+        desktopIconRefreshTimer?.invalidate()
+        desktopIconRefreshTimer = nil
+    }
+
     private func beginDesktopIconRefresh() {
-        desktopIconRefreshTask?.cancel()
+        stopDesktopIconRefresh()
         guard isDesktopManagerEnabled else { return }
-        desktopIconRefreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self, !self.isQuitting else { return }
-                let ids = self.desktopApplicationSpaceIDs()
-                let owners: [UInt64: [Int32]]? = await Task.detached(priority: .utility) {
+        let generation = desktopIconRefreshGeneration
+
+        func scheduleNextScan() {
+            desktopIconRefreshTimer?.invalidate()
+            let timer = Timer(timeInterval: 2.0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isQuitting,
+                          self.desktopIconRefreshGeneration == generation,
+                          self.isDesktopManagerEnabled else { return }
+                    self.desktopIconRefreshTimer = nil
+                    performScan()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .default)
+            RunLoop.main.add(timer, forMode: .eventTracking)
+            desktopIconRefreshTimer = timer
+        }
+
+        func performScan() {
+            guard !isQuitting,
+                  desktopIconRefreshGeneration == generation,
+                  isDesktopManagerEnabled else { return }
+            let ids = desktopApplicationSpaceIDs()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let owners: [UInt64: [Int32]]? = {
                     guard let raw = DockAwayCopyDesktopApplicationPIDs(ids.map { NSNumber(value: $0) }) else { return nil }
                     return Dictionary(uniqueKeysWithValues: raw.map { ($0.key.uint64Value, $0.value.map(\.int32Value)) })
-                }.value
-                guard !Task.isCancelled else { return }
-                if let owners, self.desktopApplicationSpaceIDs() == ids {
-                    var icons: [UInt64: [DesktopApplicationIcon]] = [:]
-                    var appCache: [Int32: NSRunningApplication] = [:]
-                    for pid in Set(owners.values.flatMap { $0 }) {
-                        if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
-                            appCache[pid] = app
+                }()
+                RunLoop.main.perform(inModes: [.default, .eventTracking]) {
+                    MainActor.assumeIsolated {
+                        guard let self, !self.isQuitting,
+                              self.desktopIconRefreshGeneration == generation,
+                              self.isDesktopManagerEnabled else { return }
+                        if let owners, self.desktopApplicationSpaceIDs() == ids {
+                            var icons: [UInt64: [DesktopApplicationIcon]] = [:]
+                            var appCache: [Int32: NSRunningApplication] = [:]
+                            for pid in Set(owners.values.flatMap { $0 }) {
+                                if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
+                                    appCache[pid] = app
+                                }
+                            }
+                            for (sid, pids) in owners {
+                                icons[sid] = self.desktopApplicationIcons(for: pids, applications: appCache)
+                            }
+                            if self.desktopTilesView?.hasActiveDesktopGesture != true {
+                                self.desktopTilesView?.updateApplicationIcons(icons)
+                            }
                         }
-                    }
-                    for (sid, pids) in owners {
-                        icons[sid] = self.desktopApplicationIcons(for: pids, applications: appCache)
-                    }
-                    if self.desktopTilesView?.hasActiveDesktopGesture != true {
-                        self.desktopTilesView?.updateApplicationIcons(icons)
+                        scheduleNextScan()
                     }
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                CFRunLoopWakeUp(CFRunLoopGetMain())
             }
         }
+
+        performScan()
     }
 
     private func refreshDesktopTiles() {
@@ -10847,6 +10885,8 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func attemptDesktopMenuRestore(generation: UInt, attemptsRemaining: Int, delay: TimeInterval = 0.04) {
+        desktopMenuRestoreTimer?.invalidate()
+        desktopMenuRestoreTimer = nil
         guard attemptsRemaining > 0 else {
             if pendingDesktopMenuRestoreGeneration == generation {
                 dockAwayDebugLog("⚠️ Menu open retry exhausted without AppKit opening the status menu")
@@ -10855,28 +10895,37 @@ final class OnboardingPrimaryButton: NSButton {
             }
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !self.isQuitting,
-                  self.pendingDesktopMenuRestoreGeneration == generation,
-                  self.statusItem?.menu != nil else { return }
-            if self.statusMenuIsOpen {
-                self.attemptDesktopMenuRestore(
-                    generation: generation,
-                    attemptsRemaining: attemptsRemaining - 1
-                )
-                return
-            }
+        // Run from CFRunLoop rather than DispatchQueue.main so opening NSMenu
+        // never occupies the main dispatch queue during nested event tracking.
+        let timer = Timer(timeInterval: max(0.001, delay), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.desktopMenuRestoreTimer = nil
+                guard !self.isQuitting,
+                      self.pendingDesktopMenuRestoreGeneration == generation,
+                      self.statusItem?.menu != nil else { return }
+                if self.statusMenuIsOpen {
+                    self.attemptDesktopMenuRestore(
+                        generation: generation,
+                        attemptsRemaining: attemptsRemaining - 1
+                    )
+                    return
+                }
 
-            self.statusItem?.button?.performClick(nil)
-            // menuWillOpen clears the token before native menu tracking begins.
-            // Reaching here with the token intact means AppKit ignored the click.
-            if self.pendingDesktopMenuRestoreGeneration == generation {
-                self.attemptDesktopMenuRestore(
-                    generation: generation,
-                    attemptsRemaining: attemptsRemaining - 1
-                )
+                self.statusItem?.button?.performClick(nil)
+                // menuWillOpen clears the token before native menu tracking begins.
+                // Reaching here with the token intact means AppKit ignored the click.
+                if self.pendingDesktopMenuRestoreGeneration == generation {
+                    self.attemptDesktopMenuRestore(
+                        generation: generation,
+                        attemptsRemaining: attemptsRemaining - 1
+                    )
+                }
             }
         }
+        RunLoop.main.add(timer, forMode: .default)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+        desktopMenuRestoreTimer = timer
     }
 
     @discardableResult
@@ -13138,13 +13187,16 @@ final class OnboardingPrimaryButton: NSButton {
             guard let self, let popover, self.startedPopover === popover else { return }
             let statusItemWasClicked = self.statusItemContainsMouse()
             dockAwayDebugLog("Startup popover outside global click")
-            DispatchQueue.main.async { [weak self, weak popover] in
-                guard let self, let popover, self.startedPopover === popover else { return }
-                self.closeStartedPopover()
-                if statusItemWasClicked {
-                    self.reopenStatusMenuAfterPopoverClick()
+            RunLoop.main.perform(inModes: [.default, .eventTracking]) { [weak self, weak popover] in
+                MainActor.assumeIsolated {
+                    guard let self, let popover, self.startedPopover === popover else { return }
+                    self.closeStartedPopover()
+                    if statusItemWasClicked {
+                        self.reopenStatusMenuAfterPopoverClick()
+                    }
                 }
             }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
         }
     }
 
@@ -13160,17 +13212,25 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func reopenStatusMenuAfterPopoverClick() {
-        DispatchQueue.main.async { [weak self] in
-            guard
-                let self,
-                self.statusItem?.menu != nil,
-                let button = self.statusItem?.button
-            else { return }
+        // Opening NSMenu enters a nested event-tracking loop until dismissal.
+        // Schedule via RunLoop.main instead of DispatchQueue.main so desktop
+        // icon and wallpaper refreshes aren't blocked while the menu is open.
+        RunLoop.main.perform(inModes: [.default, .eventTracking]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard
+                    let self,
+                    !self.isQuitting,
+                    !self.statusMenuIsOpen,
+                    self.statusItem?.menu != nil,
+                    let button = self.statusItem?.button
+                else { return }
 
-            // The popover normally consumes the status-item click while it is
-            // visible. Re-present the native status menu for that same click.
-            button.performClick(nil)
+                // The popover normally consumes the status-item click while it is
+                // visible. Re-present the native status menu for that same click.
+                button.performClick(nil)
+            }
         }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func removeStartedPopoverEventMonitors() {
@@ -13696,6 +13756,9 @@ final class OnboardingPrimaryButton: NSButton {
         openShortcutHotKey?.disable()
         openShortcutHotKey = nil
         desktopSwitcher.cancel()
+        stopDesktopIconRefresh()
+        desktopMenuRestoreTimer?.invalidate()
+        desktopMenuRestoreTimer = nil
         closeStartedPopover()
         permissionHealthTimer?.invalidate()
         permissionHealthTimer = nil
@@ -13920,6 +13983,8 @@ extension AppDelegate: NSMenuDelegate {
             populateAdvancedMenuIfNeeded(menu)
         } else if menu === statusItem.menu {
             pendingDesktopMenuRestoreGeneration = nil
+            desktopMenuRestoreTimer?.invalidate()
+            desktopMenuRestoreTimer = nil
 #if DEBUG
             DesktopReleaseDiagnostics.start()
 #endif
@@ -14055,8 +14120,7 @@ extension AppDelegate: NSMenuDelegate {
                 pendingDisplayLayoutRefresh = false
                 DispatchQueue.main.async { [weak self] in self?.updateMenuBarDesktopBadge() }
             }
-            desktopIconRefreshTask?.cancel()
-            desktopIconRefreshTask = nil
+            stopDesktopIconRefresh()
             pruneLazySubmenus()
         }
     }
