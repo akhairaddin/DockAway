@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 /// One Extras setting as onboarding shows it. The actions are the same ones
 /// the Extras menu uses.
@@ -180,7 +179,7 @@ final class OnboardingExtrasView: NSView {
             let labels = makeLabels(for: option)
             let toggle = DockMenuSwitch()
             toggle.translatesAutoresizingMaskIntoConstraints = false
-            toggle.swiftUIControlSize = .regular
+            toggle.controlSize = .regular
             toggle.setAccessibilityLabel(option.title)
             toggle.target = self
             toggle.action = #selector(toggleChanged(_:))
@@ -199,7 +198,7 @@ final class OnboardingExtrasView: NSView {
         case .toggle:
             let toggle = DockMenuSwitch()
             toggle.translatesAutoresizingMaskIntoConstraints = false
-            toggle.swiftUIControlSize = .regular
+            toggle.controlSize = .regular
             toggle.showsLabel = true
             toggle.detailLabel = option.detail
             toggle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -242,12 +241,14 @@ final class OnboardingExtrasView: NSView {
         return container
     }
 
-    /// A title and description drawn by SwiftUI exactly like DockMenuSwitch's
-    /// label, so every row's text renders the same. A play button, when the
-    /// option has a preview, follows the title.
+    /// A native AppKit title and description matching `DockMenuSwitch`'s
+    /// typography and spacing, without SwiftUI hosting overhead.
     private func makeLabels(for option: OnboardingExtrasOption) -> NSView {
-        let labels = OnboardingOptionLabelHostingView(rootView: OnboardingOptionLabel(
-            title: option.title, detail: option.detail, play: option.preview))
+        let labels = OnboardingOptionLabelView(
+            title: option.title,
+            detail: option.detail,
+            play: option.preview
+        )
         labels.translatesAutoresizingMaskIntoConstraints = false
         // Truncate rather than widen the onboarding window.
         labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -270,39 +271,69 @@ final class OnboardingExtrasView: NSView {
     }
 }
 
-private struct OnboardingOptionLabel: View {
-    let title: String
-    let detail: String
-    let play: (() -> Void)?
+private final class OnboardingOptionLabelView: NSStackView {
+    private let playHandler: (() -> Void)?
 
-    var body: some View {
-        // Matches DockMenuSwitch's label fonts and spacing.
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                if let play {
-                    Button(action: play) {
-                        Image(systemName: "play.circle")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Play \(title)")
-                }
-            }
-            Text(detail)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+    init(title: String, detail: String, play: (() -> Void)?) {
+        self.playHandler = play
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 2
+
+        let titleRow = NSStackView()
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 6
+        titleRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleRow.addArrangedSubview(titleLabel)
+
+        if play != nil {
+            let button = FirstMouseActionButton()
+            button.isBordered = false
+            button.setButtonType(.momentaryChange)
+            button.imagePosition = .imageOnly
+            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            button.image = NSImage(systemSymbolName: "play.circle", accessibilityDescription: "Play \(title)")?
+                .withSymbolConfiguration(config)
+            button.contentTintColor = .secondaryLabelColor
+            button.setAccessibilityLabel("Play \(title)")
+            button.target = self
+            button.action = #selector(playClicked)
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            titleRow.addArrangedSubview(button)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+
+        let detailLabel = NSTextField(labelWithString: detail)
+        detailLabel.font = .systemFont(ofSize: 11)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.maximumNumberOfLines = 1
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detailLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        addArrangedSubview(titleRow)
+        addArrangedSubview(detailLabel)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func playClicked() {
+        playHandler?()
     }
 }
 
 /// Lets the play button respond to the first click, like DockMenuSwitch.
-private final class OnboardingOptionLabelHostingView: NSHostingView<OnboardingOptionLabel> {
+private final class FirstMouseActionButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 

@@ -19,7 +19,7 @@ enum ScrollActivity {
     /// Whether the person is scrolling now or scrolled within the last moment.
     static var isScrolling: Bool {
         startWatching()
-        if !activeScrollViews.allObjects.isEmpty {
+        if activeScrollViews.objectEnumerator().nextObject() != nil {
             lastScrollAt = ProcessInfo.processInfo.systemUptime
             return true
         }

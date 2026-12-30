@@ -112,6 +112,16 @@ final class MissionControlWindowClose {
         readyAt = ProcessInfo.processInfo.systemUptime + 0.2
     }
 
+    static let fallbackPollInterval: TimeInterval = 1.0
+
+    private func scheduleDelayedRefresh(after delay: TimeInterval) {
+        let request = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.active, self.generation == request else { return }
+            self.refresh()
+        }
+    }
+
     private func scheduleSwipeDownReset(after delay: TimeInterval) {
         swipeDownResetWorkItem?.cancel()
         let request = generation
@@ -143,9 +153,10 @@ final class MissionControlWindowClose {
         readyAt = ProcessInfo.processInfo.systemUptime + 0.35
         guard installTap() else { stop(); report("Entry blocked: event tap creation failed"); return }
         report("Session started; event tap installed")
-        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        timer.tolerance = 0.25
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
         // Let the Mission Control entry animation finish before placing a button.
@@ -259,6 +270,7 @@ final class MissionControlWindowClose {
             if deltaY != 0 || fixedDeltaY != 0 {
                 hide()
                 readyAt = max(readyAt, ProcessInfo.processInfo.systemUptime + 0.35)
+                scheduleDelayedRefresh(after: 0.36)
             }
             return false
         case .leftMouseDown:
@@ -291,6 +303,7 @@ final class MissionControlWindowClose {
             guard let pressed = pressedTarget else {
                 windowDragInProgress = false
                 readyAt = ProcessInfo.processInfo.systemUptime + 0.2
+                scheduleDelayedRefresh(after: 0.21)
                 return false
             }
             pressedTarget = nil

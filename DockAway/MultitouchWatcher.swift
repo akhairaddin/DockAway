@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // Reads raw trackpad contacts from the private MultitouchSupport framework —
 // the only way to know fingers are resting on the trackpad before any motion
@@ -15,12 +16,44 @@ final class MultitouchWatcher {
 
     typealias FingerCountHandler = (Int) -> Void
     typealias FourFingerMotionHandler = (FourFingerMotion) -> Void
+    typealias HorizontalSwipeHandler = (HorizontalSwipe) -> Void
 
     enum FourFingerMotion {
         case horizontalLeft
         case horizontalRight
         case upward
         case downward
+    }
+
+    struct HorizontalSwipe: Equatable {
+        enum Direction: Equatable {
+            case left
+            case right
+        }
+
+        let direction: Direction
+        let fingerCount: Int
+    }
+
+    enum HorizontalSwipeEvaluation: Equatable {
+        case pending
+        case horizontal(HorizontalSwipe.Direction)
+        case verticalCommitted
+    }
+
+    nonisolated static let horizontalSwipeThreshold: Float = 0.022
+    nonisolated static let horizontalSwipeAxisDominance: Float = 1.5
+
+    nonisolated static func evaluateHorizontalSwipe(deltaX: Float, deltaY: Float) -> HorizontalSwipeEvaluation {
+        let absX = abs(deltaX)
+        let absY = abs(deltaY)
+        if absY >= horizontalSwipeThreshold && absY > absX {
+            return .verticalCommitted
+        }
+        if absX >= horizontalSwipeThreshold && absX >= absY * horizontalSwipeAxisDominance {
+            return .horizontal(deltaX < 0 ? .left : .right)
+        }
+        return .pending
     }
 
     private typealias MTDeviceRef = UnsafeMutableRawPointer
@@ -39,6 +72,7 @@ final class MultitouchWatcher {
     private(set) var shouldWarnUser = false
     private var libHandle: UnsafeMutableRawPointer?
     private var device: MTDeviceRef?
+    private var startedAt: TimeInterval?
     private var stopFn: MTDeviceStopFn?
     private var unregisterFn: MTRegisterFn?
     private var releaseFn: MTDeviceReleaseFn?
@@ -46,12 +80,69 @@ final class MultitouchWatcher {
     private static let frameworkPath =
         "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
 
+    /// `MTDeviceStart` emits no frames until a finger touches the trackpad, so
+    /// after a few 90–120 Hz scan periods with no frame we know zero fingers
+    /// are resting on the trackpad (allowing external mouse clicks to pass
+    /// immediately without waiting on a trackpad report).
+    static let initialFrameGrace: TimeInterval = 0.05
+
+    /// Resolves the live trackpad finger count from watcher state.
+    nonisolated static func resolvedFingerCount(
+        isRunning: Bool,
+        liveCount: Int?,
+        startedAt: TimeInterval?,
+        now: TimeInterval
+    ) -> Int? {
+        guard isRunning else { return nil }
+        if let liveCount { return liveCount }
+        guard let startedAt, now - startedAt >= initialFrameGrace else { return nil }
+        return 0
+    }
+
+    /// Most recent raw trackpad contact count observed by the multitouch
+    /// callback, `0` once `initialFrameGrace` elapses after `start()` with no
+    /// contact frames, or `nil` when stopped or still inside the initial grace.
+    /// Read synchronously so click handlers never race queued main-thread work.
+    var currentFingerCount: Int? {
+        Self.resolvedFingerCount(
+            isRunning: isRunning,
+            liveCount: mtLiveFingerCountLock.withLock { $0 },
+            startedAt: startedAt,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    func setReportsLowFingerCounts(_ enabled: Bool) {
+        mtReportLowFingerCountsLock.withLock { state in
+            if enabled && !state.enabled {
+                state.needsResync = true
+            } else if !enabled {
+                state.needsResync = false
+            }
+            state.enabled = enabled
+        }
+    }
+
+    func setWatchesHorizontalSwipe(_ enabled: Bool) {
+        mtWatchHorizontalSwipeLock.withLock { $0 = enabled }
+    }
+
+    nonisolated static func shouldDispatchFingerCountChange(
+        previous: Int32,
+        current: Int32,
+        gestureSequenceActive: Bool,
+        reportLowFingerCounts: Bool
+    ) -> Bool {
+        reportLowFingerCounts || current >= 3 || previous >= 3 || (gestureSequenceActive && current == 0)
+    }
+
     // Finger-count changes fire on contact. Once four contacts move far enough
     // to reject resting noise, their dominant direction is reported once.
     @discardableResult
     func start(
         onFingerCountChange handler: @escaping FingerCountHandler,
-        onFourFingerMotion motionHandler: @escaping FourFingerMotionHandler
+        onFourFingerMotion motionHandler: @escaping FourFingerMotionHandler,
+        onHorizontalSwipe horizontalSwipeHandler: HorizontalSwipeHandler? = nil
     ) -> Bool {
         guard !isRunning else { return true }
 
@@ -100,13 +191,19 @@ final class MultitouchWatcher {
         // A stop/resume can happen while fingers are still resting on the
         // trackpad. Force the first fresh frame through after every restart.
         mtLastFingerCount = -1
+        mtLiveFingerCountLock.withLock { $0 = nil }
+        mtGestureSequenceActive = false
         mtFourFingerOrigin = nil
         mtFourFingerMotionSent = false
+        mtHorizontalSwipeOrigin = nil
+        mtHorizontalSwipeResolved = false
         mtFingerHandler = handler
         mtMotionHandler = motionHandler
+        mtHorizontalSwipeHandler = horizontalSwipeHandler
         registerCB(dev, mtContactCallback)
         startDevice(dev, 0)
 
+        startedAt = ProcessInfo.processInfo.systemUptime
         isRunning = true
         failureReason = nil
         shouldWarnUser = false
@@ -121,10 +218,16 @@ final class MultitouchWatcher {
             releaseFn?(dev)
         }
         device = nil
+        startedAt = nil
+        mtLiveFingerCountLock.withLock { $0 = nil }
         mtFingerHandler = nil
         mtMotionHandler = nil
+        mtHorizontalSwipeHandler = nil
+        mtGestureSequenceActive = false
         mtFourFingerOrigin = nil
         mtFourFingerMotionSent = false
+        mtHorizontalSwipeOrigin = nil
+        mtHorizontalSwipeResolved = false
         isRunning = false
     }
 
@@ -175,11 +278,23 @@ private struct MTContact {
     var unknown2: Float
 }
 
+private struct MTReportLowFingerCountsState {
+    var enabled = false
+    var needsResync = false
+}
+
 private var mtFingerHandler: MultitouchWatcher.FingerCountHandler?
 private var mtMotionHandler: MultitouchWatcher.FourFingerMotionHandler?
+private var mtHorizontalSwipeHandler: MultitouchWatcher.HorizontalSwipeHandler?
 private var mtLastFingerCount: Int32 = -1
+private var mtGestureSequenceActive = false
+private let mtReportLowFingerCountsLock = OSAllocatedUnfairLock(initialState: MTReportLowFingerCountsState())
+private let mtWatchHorizontalSwipeLock = OSAllocatedUnfairLock(initialState: false)
+private let mtLiveFingerCountLock = OSAllocatedUnfairLock<Int?>(initialState: nil)
 private var mtFourFingerOrigin: MTPoint?
 private var mtFourFingerMotionSent = false
+private var mtHorizontalSwipeOrigin: MTPoint?
+private var mtHorizontalSwipeResolved = false
 // 0.35% of the normalized trackpad surface: enough to reject resting noise,
 // but early enough to hide before macOS visibly begins a Space transition.
 private let mtMotionThreshold: Float = 0.0035
@@ -193,13 +308,27 @@ private let mtContactCallback: @convention(c)
         let hadGestureContact = mtLastFingerCount >= 3
         let hasGestureContact = nFingers >= 3
         var detectedMotion: MultitouchWatcher.FourFingerMotion?
+        var detectedHorizontalSwipe: MultitouchWatcher.HorizontalSwipe?
+        let (reportLowCounts, needsResync) = mtReportLowFingerCountsLock.withLock { state -> (Bool, Bool) in
+            let resync = state.needsResync
+            if resync { state.needsResync = false }
+            return (state.enabled, resync)
+        }
+        let watchHorizontalSwipe = mtWatchHorizontalSwipeLock.withLock { $0 }
 
         // MultitouchSupport still delivers hardware frames, but after the
         // gesture direction is known—or while fewer than three fingers remain
         // unchanged—there is no useful work for DockAway to perform.
+        let needsGestureTracking = hasGestureContact
+            && (!mtFourFingerMotionSent || (watchHorizontalSwipe && !mtHorizontalSwipeResolved))
         if !countChanged,
-           !hasGestureContact || mtFourFingerMotionSent {
+           !needsResync,
+           !needsGestureTracking {
             return 0
+        }
+
+        if countChanged {
+            mtLiveFingerCountLock.withLock { $0 = Int(nFingers) }
         }
 
         if hasGestureContact, let contactBytes {
@@ -241,19 +370,61 @@ private let mtContactCallback: @convention(c)
                     mtFourFingerMotionSent = true
                 }
             }
+
+            if countChanged || mtHorizontalSwipeOrigin == nil {
+                mtHorizontalSwipeOrigin = centroid
+                if !hadGestureContact || nFingers > mtLastFingerCount {
+                    mtHorizontalSwipeResolved = false
+                }
+            } else if watchHorizontalSwipe && !mtHorizontalSwipeResolved, let origin = mtHorizontalSwipeOrigin {
+                switch MultitouchWatcher.evaluateHorizontalSwipe(
+                    deltaX: centroid.x - origin.x,
+                    deltaY: centroid.y - origin.y
+                ) {
+                case .horizontal(let direction):
+                    detectedHorizontalSwipe = MultitouchWatcher.HorizontalSwipe(
+                        direction: direction,
+                        fingerCount: count
+                    )
+                    mtHorizontalSwipeResolved = true
+                case .verticalCommitted:
+                    mtHorizontalSwipeResolved = true
+                case .pending:
+                    break
+                }
+            }
         } else {
             mtFourFingerOrigin = nil
             mtFourFingerMotionSent = false
+            mtHorizontalSwipeOrigin = nil
+            mtHorizontalSwipeResolved = false
         }
 
+        let previousCount = mtLastFingerCount
         mtLastFingerCount = nFingers
+        if nFingers >= 3 {
+            mtGestureSequenceActive = true
+        }
         // Also report three-finger Mission Control gestures and their release.
-        if countChanged {
+        let shouldDispatchCount = (countChanged || needsResync)
+            && MultitouchWatcher.shouldDispatchFingerCountChange(
+                previous: needsResync ? -1 : previousCount,
+                current: nFingers,
+                gestureSequenceActive: mtGestureSequenceActive,
+                reportLowFingerCounts: reportLowCounts
+            )
+        if nFingers == 0 {
+            mtGestureSequenceActive = false
+        }
+        if shouldDispatchCount {
             let count = Int(nFingers)
             DispatchQueue.main.async { mtFingerHandler?(count) }
         }
         if let detectedMotion {
             DispatchQueue.main.async { mtMotionHandler?(detectedMotion) }
+        }
+        if let detectedHorizontalSwipe {
+            DispatchQueue.main.async { mtHorizontalSwipeHandler?(detectedHorizontalSwipe) }
         }
         return 0
     }

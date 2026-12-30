@@ -6,9 +6,13 @@ import CoreAudio
 @MainActor
 final class MutedVolumeMenuBarController {
     static let preferenceKey = "showSoundMenuBarWhenMuted"
+    static let fallbackPollInterval: TimeInterval = 20.0
     private static let ownershipKey = "mutedSoundMenuBarOwnedMode"
     private static let domain = "com.apple.controlcenter" as CFString
     private var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isSystemSettingsFrontmost = false
+    private var pendingSettingsLeaveRefresh: DispatchWorkItem?
     private var timer: Timer?
     private var device = AudioDeviceID(kAudioObjectUnknown)
     private var expectedMode: Int?
@@ -89,23 +93,78 @@ final class MutedVolumeMenuBarController {
         }
         isRunning = true
         expectedMode = 2
+        isSystemSettingsFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
         UserDefaults.standard.set(true, forKey: Self.preferenceKey)
+        startWorkspaceObservers()
         rebindDevice()
         guard isRunning else { return false }
-        // Also notice manual visibility changes and devices whose drivers omit callbacks.
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        // CoreAudio listeners handle volume/mute/device changes immediately.
+        // This slow fallback catches manual visibility changes and drivers
+        // whose callbacks omit updates.
+        let timer = Timer(timeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
         }
-        timer.tolerance = 0.2
-        RunLoop.main.add(timer, forMode: .common)
+        timer.tolerance = 4.0
+        RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
         return true
+    }
+
+    private func startWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else { return }
+                let wasSettings = self.isSystemSettingsFrontmost
+                self.isSystemSettingsFrontmost = bundleID == "com.apple.systempreferences"
+                if wasSettings && !self.isSystemSettingsFrontmost {
+                    self.refresh()
+                    self.pendingSettingsLeaveRefresh?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.isRunning else { return }
+                            self.pendingSettingsLeaveRefresh = nil
+                            self.refresh()
+                        }
+                    }
+                    self.pendingSettingsLeaveRefresh = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+                }
+            }
+        })
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.isSystemSettingsFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
+                    self.refresh()
+                }
+            })
+        }
+    }
+
+    private func removeWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        pendingSettingsLeaveRefresh?.cancel()
+        pendingSettingsLeaveRefresh = nil
+        isSystemSettingsFrontmost = false
     }
 
     func stop() {
         isRunning = false
         timer?.invalidate()
         timer = nil
+        removeWorkspaceObservers()
         removeListeners()
         if let expectedMode, Self.readMode() == expectedMode {
             if Self.writeMode(2) { UserDefaults.standard.removeObject(forKey: Self.ownershipKey) }
@@ -204,7 +263,7 @@ final class MutedVolumeMenuBarController {
         // While the person is in System Settings, Sound's setting stays as
         // it is, so DockAway never changes it under them as they pick one.
         // It catches up once they leave.
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" { return }
+        if isSystemSettingsFrontmost { return }
         if currentDevice() != device { rebindDevice(); return }
         // Unknown output state should not strand a temporary Always Show setting.
         let desired = Self.desiredMode(isSilent: silent() ?? false)

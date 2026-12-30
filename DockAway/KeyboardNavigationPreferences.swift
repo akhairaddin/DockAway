@@ -244,6 +244,8 @@ final class KeyboardNavigationPreferences {
     static let enabledKey = "desktopKeyboardNavigationEnabled"
     static let rightHandEnabledKey = "desktopKeyboardNavigationRightHandEnabled"
     static let leftHandEnabledKey = "desktopKeyboardNavigationLeftHandEnabled"
+    static let rightOptionArrowSwitchKey = "desktopKeyboardRightOptionArrowSwitchEnabled"
+    static let rightOptionSlashDeleteKey = "desktopKeyboardRightOptionSlashDeleteEnabled"
 
     static var isEnabled: Bool {
         get {
@@ -275,6 +277,16 @@ final class KeyboardNavigationPreferences {
     static var isLeftHandEnabled: Bool {
         get { UserDefaults.standard.object(forKey: leftHandEnabledKey) as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: leftHandEnabledKey) }
+    }
+
+    static var isRightOptionArrowSwitchEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: rightOptionArrowSwitchKey) }
+        set { UserDefaults.standard.set(newValue, forKey: rightOptionArrowSwitchKey) }
+    }
+
+    static var isRightOptionSlashDeleteEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: rightOptionSlashDeleteKey) }
+        set { UserDefaults.standard.set(newValue, forKey: rightOptionSlashDeleteKey) }
     }
 
     static func isHandEnabled(_ hand: NavigationHand) -> Bool {

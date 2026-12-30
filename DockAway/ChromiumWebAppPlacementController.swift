@@ -40,7 +40,25 @@ final class ChromiumWebAppPlacementController {
         let deadline: Date
     }
 
+    private static let dragThreshold: CGFloat = 6
+    private static let holdMenuReplayDelay: TimeInterval = 0.35
+    private static let recentLaunchCooldown: TimeInterval = 2.0
+    private static let syntheticReplayMarker: Int64 = 0x4348524D
+
+    private struct PendingBrowserLaunch: Sendable {
+        let bundleURL: URL
+        let bundlePath: String
+        let bundleIdentifier: String
+        let origin: CGPoint
+        let targetDisplayID: CGDirectDisplayID
+        let targetSpaceID: UInt64?
+    }
+
     private var pendingTargets: [pid_t: PendingTarget] = [:]
+    private var pendingBrowserLaunch: PendingBrowserLaunch?
+    private var holdReplayWorkItem: DispatchWorkItem?
+    private var recentBrowserLaunches: [String: TimeInterval] = [:]
+    private var bundleIdentifierCache: [String: String] = [:]
 
     func setEnabled(_ enabled: Bool) {
         if enabled {
@@ -87,25 +105,34 @@ final class ChromiumWebAppPlacementController {
         }
 
         if AccessibilityTrust.isTrustedForAllApplications() {
-            eventTap = EventTap(events: [.leftMouseDown]) { [weak self] type, event in
-                guard let self, self.isRunning else { return false }
-                guard type != .tapDisabledByTimeout,
-                      type != .tapDisabledByUserInput else { return false }
-                let userData = event.getIntegerValueField(.eventSourceUserData)
-                guard userData == 0 || userData == EventTap.replayedClickMarker else { return false }
-                self.handleMouseDown(at: event.location)
-                return false
+            eventTap = EventTap(
+                events: [.leftMouseDown, .leftMouseDragged, .leftMouseUp],
+                options: .defaultTap,
+                priority: 1
+            ) { [weak self] type, event in
+                self?.handleEvent(type: type, event: event) ?? false
+            }
+            if eventTap == nil {
+                eventTap = EventTap(events: [.leftMouseDown], options: .listenOnly) { [weak self] type, event in
+                    guard let self, self.isRunning else { return false }
+                    guard type != .tapDisabledByTimeout,
+                          type != .tapDisabledByUserInput else { return false }
+                    let userData = event.getIntegerValueField(.eventSourceUserData)
+                    guard userData == 0 || userData == EventTap.replayedClickMarker else { return false }
+                    _ = self.handleMouseDown(at: event.location)
+                    return false
+                }
             }
         }
         if eventTap == nil {
             globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
                 guard let self, self.isRunning else { return }
-                self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
+                _ = self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
             }
 
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
                 guard let self, self.isRunning else { return event }
-                self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
+                _ = self.handleMouseDown(at: CursorTeleportManager.currentCursorQuartzPoint())
                 return event
             }
         }
@@ -134,12 +161,15 @@ final class ChromiumWebAppPlacementController {
             self.localMouseMonitor = nil
         }
 
+        cancelPendingBrowserLaunch()
         for task in activeTrackingTasks.values {
             task.cancel()
         }
         activeTrackingTasks.removeAll()
         pendingTargets.removeAll()
         lastRelocatedAt.removeAll()
+        recentBrowserLaunches.removeAll()
+        bundleIdentifierCache.removeAll()
     }
 
     func recentlyRelocated(
@@ -153,15 +183,68 @@ final class ChromiumWebAppPlacementController {
 
     // MARK: - Event Handling
 
-    private func handleMouseDown(at point: CGPoint) {
-        guard isRunning, DockHitTesting.pointIsNearDock(point) else { return }
-        guard let dockPID = DockHitTesting.dockProcessIdentifier() else { return }
+    private func handleEvent(type: CGEventType, event: CGEvent) -> Bool {
+        guard isRunning else { return false }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            cancelPendingBrowserLaunch()
+            return false
+        }
+        let userData = event.getIntegerValueField(.eventSourceUserData)
+        guard userData == 0 || userData == EventTap.replayedClickMarker else { return false }
+
+        switch type {
+        case .leftMouseDown:
+            cancelPendingBrowserLaunch()
+            return handleMouseDown(at: event.location, event: event)
+
+        case .leftMouseDragged:
+            guard let pending = pendingBrowserLaunch else { return false }
+            if hypot(event.location.x - pending.origin.x, event.location.y - pending.origin.y) > Self.dragThreshold {
+                cancelPendingBrowserLaunch()
+                replayMouseDown(at: pending.origin)
+                return false
+            }
+            return true
+
+        case .leftMouseUp:
+            guard let pending = pendingBrowserLaunch else { return false }
+            cancelPendingBrowserLaunch()
+            let withinThreshold = hypot(
+                event.location.x - pending.origin.x,
+                event.location.y - pending.origin.y
+            ) <= Self.dragThreshold
+            let stayedOnItem = withinThreshold || dockItemBundlePath(at: event.location) == pending.bundlePath
+            guard stayedOnItem,
+                  !Self.isApplicationRunning(
+                      bundlePath: pending.bundlePath,
+                      bundleIdentifier: pending.bundleIdentifier
+                  ) else {
+                return true
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            recentBrowserLaunches = recentBrowserLaunches.filter { now - $0.value < Self.recentLaunchCooldown }
+            recentBrowserLaunches[pending.bundlePath] = now
+            launchChromiumBrowserOnActiveDesktop(pending)
+            return true
+
+        default:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func handleMouseDown(at point: CGPoint, event: CGEvent? = nil) -> Bool {
+        guard isRunning, DockHitTesting.pointIsNearDock(point) else { return false }
+        guard let dockPID = DockHitTesting.dockProcessIdentifier() else { return false }
+        if event != nil, !Self.dockOwns(point: point, processIdentifier: dockPID) {
+            return false
+        }
 
         let dock = AXUIElementCreateApplication(dockPID)
-        AXUIElementSetMessagingTimeout(dock, 0.1)
+        AXUIElementSetMessagingTimeout(dock, 0.08)
         var elem: AXUIElement?
         guard AXUIElementCopyElementAtPosition(dock, Float(point.x), Float(point.y), &elem) == .success,
-              let elem = elem else { return }
+              let elem = elem else { return false }
 
         let title = elem.string(kAXTitleAttribute)
         let subrole = elem.string(kAXSubroleAttribute)
@@ -173,39 +256,148 @@ final class ChromiumWebAppPlacementController {
             handleTrashDockClicked(at: point)
         } else if isFinder {
             handleFinderDockClicked(at: point)
-        } else {
-            // Check if it's a Chromium Web App Dock item
-            if let url = elem.url(kAXURLAttribute) {
-                let bundlePath = url.standardizedFileURL.path
-                if let app = NSWorkspace.shared.runningApplications.first(where: {
-                    $0.bundleURL?.standardizedFileURL.path == bundlePath && Self.isChromiumWebApp($0)
-                }) {
-                    let pid = app.processIdentifier
-                    let existingRealWids = Self.spaceAssignedRegularWindowIDs(for: pid)
-                    // If the Chrome Web App already has an open or minimized window,
-                    // let macOS activate/restore it where it lives so Cursor Teleport
-                    // moves the cursor to the app instead of pulling the app here.
-                    guard WindowPlacementRelocationDecision.shouldRelocateChromiumWebAppDockClick(
-                        existingSpaceAssignedWindowCount: existingRealWids.count
-                    ) else {
-                        return
-                    }
+        } else if let url = elem.url(kAXURLAttribute) {
+            let bundlePath = url.standardizedFileURL.path
+            if let app = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleURL?.standardizedFileURL.path == bundlePath && Self.isChromiumWebApp($0)
+            }) {
+                let pid = app.processIdentifier
+                let existingRealWids = Self.spaceAssignedRegularWindowIDs(for: pid)
+                // If the Chrome Web App already has an open or minimized window,
+                // let macOS activate/restore it where it lives so Cursor Teleport
+                // moves the cursor to the app instead of pulling the app here.
+                guard WindowPlacementRelocationDecision.shouldRelocateChromiumWebAppDockClick(
+                    existingSpaceAssignedWindowCount: existingRealWids.count
+                ) else {
+                    return false
+                }
+                let activeDisplays = CursorTeleportManager.activeDisplays()
+                let targetDisplayID = CursorTeleportManager.display(containing: point, in: activeDisplays) ?? CGMainDisplayID()
+                if let targetSpaceID = currentSpaceProvider?(targetDisplayID) {
+                    pendingTargets[pid] = PendingTarget(
+                        kind: .chromiumWebApp(existingWids: existingRealWids),
+                        displayID: targetDisplayID,
+                        spaceID: targetSpaceID,
+                        deadline: Date().addingTimeInterval(3.0)
+                    )
+                    trackPendingWindow(
+                        for: app,
+                        targetDisplayID: targetDisplayID,
+                        targetSpaceID: targetSpaceID,
+                        kind: .chromiumWebApp(existingWids: existingRealWids)
+                    )
+                }
+            } else if let event, subrole == "AXApplicationDockItem" {
+                if let frame = elem.frame, !frame.insetBy(dx: -2, dy: -2).contains(point) {
+                    return false
+                }
+                let bundleIdentifier = cachedBundleIdentifier(for: url)
+                let running = bundleIdentifier.map {
+                    Self.isApplicationRunning(bundlePath: bundlePath, bundleIdentifier: $0)
+                } ?? NSWorkspace.shared.runningApplications.contains {
+                    !$0.isTerminated && $0.bundleURL?.standardizedFileURL.path == bundlePath
+                }
+                let hasModifiers = !event.flags.intersection([
+                    .maskCommand, .maskControl, .maskAlternate, .maskShift
+                ]).isEmpty
+                let clickCount = event.getIntegerValueField(.mouseEventClickState)
+                let hasExplicitBinding = WindowPlacementRelocationDecision.hasExplicitSingleSpaceBinding(
+                    bundleIdentifier: bundleIdentifier,
+                    appBindings: Self.spacesAppBindings()
+                )
+                let now = ProcessInfo.processInfo.systemUptime
+                let launchedRecently = recentBrowserLaunches[bundlePath].map {
+                    now - $0 < Self.recentLaunchCooldown
+                } ?? false
+                if let bundleIdentifier,
+                   WindowPlacementRelocationDecision.shouldInterceptClosedChromiumBrowserDockClick(
+                       bundleIdentifier: bundleIdentifier,
+                       isRunning: running,
+                       hasModifiers: hasModifiers,
+                       clickCount: clickCount,
+                       hasExplicitSingleSpaceBinding: hasExplicitBinding,
+                       launchedRecently: launchedRecently
+                   ) {
                     let activeDisplays = CursorTeleportManager.activeDisplays()
                     let targetDisplayID = CursorTeleportManager.display(containing: point, in: activeDisplays) ?? CGMainDisplayID()
-                    if let targetSpaceID = currentSpaceProvider?(targetDisplayID) {
-                        pendingTargets[pid] = PendingTarget(
-                            kind: .chromiumWebApp(existingWids: existingRealWids),
-                            displayID: targetDisplayID,
-                            spaceID: targetSpaceID,
-                            deadline: Date().addingTimeInterval(3.0)
-                        )
-                        trackPendingWindow(
-                            for: app,
-                            targetDisplayID: targetDisplayID,
-                            targetSpaceID: targetSpaceID,
-                            kind: .chromiumWebApp(existingWids: existingRealWids)
-                        )
+                    let targetSpaceID = currentSpaceProvider?(targetDisplayID)
+                    pendingBrowserLaunch = PendingBrowserLaunch(
+                        bundleURL: url.standardizedFileURL,
+                        bundlePath: bundlePath,
+                        bundleIdentifier: bundleIdentifier,
+                        origin: point,
+                        targetDisplayID: targetDisplayID,
+                        targetSpaceID: targetSpaceID
+                    )
+                    let replay = DispatchWorkItem { [weak self] in
+                        guard let self, let pending = self.pendingBrowserLaunch else { return }
+                        self.cancelPendingBrowserLaunch()
+                        self.replayMouseDown(at: pending.origin)
                     }
+                    holdReplayWorkItem = replay
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdMenuReplayDelay, execute: replay)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func cancelPendingBrowserLaunch() {
+        holdReplayWorkItem?.cancel()
+        holdReplayWorkItem = nil
+        pendingBrowserLaunch = nil
+    }
+
+    private func replayMouseDown(at point: CGPoint) {
+        guard let down = CGEvent(
+            mouseEventSource: CGEventSource(stateID: .hidSystemState),
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) else { return }
+        down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticReplayMarker)
+        if let eventTap {
+            eventTap.post(down)
+        } else {
+            down.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func launchChromiumBrowserOnActiveDesktop(_ pending: PendingBrowserLaunch) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.arguments = WindowPlacementRelocationDecision.chromiumBrowserLaunchArguments()
+        dockAwayDebugLog("Launching \(pending.bundleIdentifier) on active desktop without space restoration")
+        NSWorkspace.shared.openApplication(at: pending.bundleURL, configuration: configuration) { [weak self] app, error in
+            let pid = app?.processIdentifier
+            let errorDescription = error?.localizedDescription
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    if let errorDescription {
+                        self.recentBrowserLaunches.removeValue(forKey: pending.bundlePath)
+                        dockAwayDebugLog("Failed to launch \(pending.bundleIdentifier) on active desktop: \(errorDescription)")
+                        return
+                    }
+                    guard let pid,
+                          let runningApp = NSRunningApplication(processIdentifier: pid),
+                          let targetSpaceID = pending.targetSpaceID else {
+                        return
+                    }
+                    self.pendingTargets[pid] = PendingTarget(
+                        kind: .chromiumWebApp(existingWids: []),
+                        displayID: pending.targetDisplayID,
+                        spaceID: targetSpaceID,
+                        deadline: Date().addingTimeInterval(5.0)
+                    )
+                    self.trackPendingWindow(
+                        for: runningApp,
+                        targetDisplayID: pending.targetDisplayID,
+                        targetSpaceID: targetSpaceID,
+                        kind: .chromiumWebApp(existingWids: []),
+                        maxIterations: 100
+                    )
                 }
             }
         }
@@ -336,7 +528,9 @@ final class ChromiumWebAppPlacementController {
     }
 
     func handleWindowCreated(processIdentifier pid: pid_t, windowElement: AXUIElement) {
-        guard isRunning, Self.isManaged(pid: pid) else { return }
+        guard isRunning else { return }
+        let hasActivePendingTarget = (pendingTargets[pid]?.deadline ?? .distantPast) > Date()
+        guard Self.isManaged(pid: pid) || hasActivePendingTarget else { return }
         guard let wid = windowElement.windowID,
               DockAwayIsWindowOrderedIn(wid),
               let info = Self.regularWindowInfo(for: wid, pid: pid) else {
@@ -403,7 +597,8 @@ final class ChromiumWebAppPlacementController {
         for app: NSRunningApplication,
         targetDisplayID: CGDirectDisplayID,
         targetSpaceID: UInt64,
-        kind: WindowPlacementKind
+        kind: WindowPlacementKind,
+        maxIterations: Int = 60
     ) {
         let pid = app.processIdentifier
         activeTrackingTasks[pid]?.cancel()
@@ -419,7 +614,7 @@ final class ChromiumWebAppPlacementController {
 
             let trashName = Self.localizedTrashName
 
-            for iteration in 0..<60 { // Poll for up to 3.0s (60 * 50ms)
+            for iteration in 0..<maxIterations { // Poll for up to maxIterations * 50ms
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 guard !Task.isCancelled, self.isRunning else { return }
 
@@ -559,6 +754,68 @@ final class ChromiumWebAppPlacementController {
     }
 
     // MARK: - Identification Helpers
+
+    private func cachedBundleIdentifier(for url: URL) -> String? {
+        let path = url.standardizedFileURL.path
+        if let cached = bundleIdentifierCache[path] {
+            return cached
+        }
+        guard let identifier = Bundle(url: url.standardizedFileURL)?.bundleIdentifier else {
+            return nil
+        }
+        bundleIdentifierCache[path] = identifier
+        return identifier
+    }
+
+    private func dockItemBundlePath(at point: CGPoint) -> String? {
+        guard let dockPID = DockHitTesting.dockProcessIdentifier(),
+              Self.dockOwns(point: point, processIdentifier: dockPID) else {
+            return nil
+        }
+        let dock = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(dock, 0.08)
+        var elem: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(dock, Float(point.x), Float(point.y), &elem) == .success,
+              let elem,
+              let url = elem.url(kAXURLAttribute) else {
+            return nil
+        }
+        return url.standardizedFileURL.path
+    }
+
+    private static func spacesAppBindings() -> [String: Any]? {
+        CFPreferencesCopyAppValue("app-bindings" as CFString, "com.apple.spaces" as CFString) as? [String: Any]
+    }
+
+    private static func dockOwns(point: CGPoint, processIdentifier: pid_t) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly],
+            kCGNullWindowID
+        ) as? [[String: Any]] else { return false }
+
+        return windows.contains { window in
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == processIdentifier,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+                return false
+            }
+            return frame.insetBy(dx: -4, dy: -4).contains(point)
+        }
+    }
+
+    private static func isApplicationRunning(bundlePath: String, bundleIdentifier: String) -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            guard !app.isTerminated else { return false }
+            if app.bundleURL?.standardizedFileURL.path == bundlePath {
+                return true
+            }
+            if let appBundleID = app.bundleIdentifier,
+               appBundleID.caseInsensitiveCompare(bundleIdentifier) == .orderedSame {
+                return true
+            }
+            return false
+        }
+    }
 
     static func frontmostOrderedInOffSpaceWindow(
         for pid: pid_t,

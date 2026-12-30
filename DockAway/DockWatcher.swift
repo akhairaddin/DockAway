@@ -90,6 +90,29 @@ private final class DockWatcherSpaceAPI {
     private var mainConnectionIDFn: MainConnectionIDFn?
     private var copyManagedDisplaySpacesFn: CopyManagedDisplaySpacesFn?
     private var copyWindowsWithOptionsAndTagsFn: CopyWindowsWithOptionsAndTagsFn?
+    private var cachedManagedDisplays: [[String: Any]]?
+    private var desktopInfoCache = [CGDirectDisplayID: DesktopInfo]()
+
+    func invalidateDesktopCache() {
+        cachedManagedDisplays = nil
+        desktopInfoCache.removeAll(keepingCapacity: true)
+    }
+
+    private func managedDisplays() -> [[String: Any]]? {
+        if let cachedManagedDisplays {
+            return cachedManagedDisplays
+        }
+        guard
+            let mainConnectionIDFn,
+            let copyManagedDisplaySpacesFn,
+            let rawDisplays = copyManagedDisplaySpacesFn(
+                mainConnectionIDFn()
+            )?.takeRetainedValue(),
+            let displays = Self.dictionaryArray(from: rawDisplays)
+        else { return nil }
+        cachedManagedDisplays = displays
+        return displays
+    }
 
     init() {
         let frameworkPaths = [
@@ -143,12 +166,7 @@ private final class DockWatcherSpaceAPI {
 
     func neighbors(on displayID: CGDirectDisplayID) -> Neighbors? {
         guard
-            let mainConnectionIDFn,
-            let copyManagedDisplaySpacesFn,
-            let rawDisplays = copyManagedDisplaySpacesFn(
-                mainConnectionIDFn()
-            )?.takeRetainedValue(),
-            let displays = Self.dictionaryArray(from: rawDisplays),
+            let displays = managedDisplays(),
             let display = matchingDisplay(in: displays, displayID: displayID),
             let current = display["Current Space"] as? [String: Any],
             let currentID = Self.spaceIdentifier(in: current),
@@ -178,9 +196,7 @@ private final class DockWatcherSpaceAPI {
     /// Apps whose fullscreen Space is showing on any display, including both
     /// sides of a split view.
     func currentFullscreenApplicationPIDs() -> Set<pid_t> {
-        guard let mainConnectionIDFn, let copyManagedDisplaySpacesFn,
-              let rawDisplays = copyManagedDisplaySpacesFn(mainConnectionIDFn())?.takeRetainedValue(),
-              let displays = Self.dictionaryArray(from: rawDisplays) else { return [] }
+        guard let displays = managedDisplays() else { return [] }
         var pids = Set<pid_t>()
         for display in displays {
             guard let current = display["Current Space"] as? [String: Any],
@@ -194,13 +210,11 @@ private final class DockWatcherSpaceAPI {
     }
 
     func currentDesktopInfo(on displayID: CGDirectDisplayID) -> DesktopInfo? {
+        if let cached = desktopInfoCache[displayID] {
+            return cached
+        }
         guard
-            let mainConnectionIDFn,
-            let copyManagedDisplaySpacesFn,
-            let rawDisplays = copyManagedDisplaySpacesFn(
-                mainConnectionIDFn()
-            )?.takeRetainedValue(),
-            let displays = Self.dictionaryArray(from: rawDisplays),
+            let displays = managedDisplays(),
             let display = matchingDisplay(in: displays, displayID: displayID, allowFallback: false),
             let current = display["Current Space"] as? [String: Any],
             let currentID = Self.spaceIdentifier(in: current),
@@ -241,23 +255,28 @@ private final class DockWatcherSpaceAPI {
             fullscreenApplicationNames: fullscreenApplicationNames
         )
 
+        let info: DesktopInfo
         guard let currentIndex = desktopSpaces.firstIndex(where: {
             Self.spaceIdentifier(in: $0) == currentID
         }) else {
-            return DesktopInfo(
+            info = DesktopInfo(
                 currentDesktopIndex: 0,
                 totalDesktops: desktopSpaces.count,
                 isFullScreenApp: true,
                 selection: selection
             )
+            desktopInfoCache[displayID] = info
+            return info
         }
 
-        return DesktopInfo(
+        info = DesktopInfo(
             currentDesktopIndex: currentIndex + 1,
             totalDesktops: desktopSpaces.count,
             isFullScreenApp: false,
             selection: selection
         )
+        desktopInfoCache[displayID] = info
+        return info
     }
 
     func windowIDs(on spaceID: UInt64) -> [CGWindowID]? {
@@ -405,9 +424,16 @@ final class DockWatcher {
     private var pendingMissionControlRefresh: DispatchWorkItem?
     private var pendingDockObserverRetry: DispatchWorkItem?
     private var pendingDockDisplayHandoffWork: DispatchWorkItem?
+    private var pendingPostToggleHoverClear: DispatchWorkItem?
+    private var pendingPostHideVerification: DispatchWorkItem?
     private var pendingObserverRetries = [pid_t: DispatchWorkItem]()
     private var safetyTimer: Timer?
-    private var pointerDisplayTimer: Timer?
+    private var pointerDisplayGlobalMonitor: Any?
+    private var pointerDisplayLocalMonitor: Any?
+    private var cachedDisplayFrames: [(id: CGDirectDisplayID, frame: NSRect)] = []
+    private var lastPointerDisplayFrame: NSRect?
+    private var missionControlPollTimer: Timer?
+    private var missionControlPollInterval: TimeInterval?
     private var visibleHoldDestinationTimer: Timer?
     private var accessibilityObservations = [pid_t: DockWatcherAXObservation]()
     private var dockAccessibilityObservation: DockWatcherAXObservation?
@@ -433,6 +459,7 @@ final class DockWatcher {
                 missionControlWindowClose.setActive(true)
                 missionControlDesktopCloseButtons.setActive(true)
             }
+            onMissionControlAssistantSuppressionChanged?(suppressMissionControlAssistants)
         }
     }
     var isMissionControlActive: Bool {
@@ -445,6 +472,7 @@ final class DockWatcher {
         didSet {
             guard autoHidePaused != oldValue else { return }
             if autoHidePaused {
+                cancelPendingStuckHoverWork(cancelInFlightStep2: true)
                 cancelDockDisplayHandoff()
                 clearHiddenHold()
                 clearVisibleHold()
@@ -479,6 +507,9 @@ final class DockWatcher {
     /// evaluation tries again.
     private var pausedShowPending = false
     var onAccessibilityEvent: ((pid_t, AXUIElement, String) -> Void)?
+    var onRunningStateChanged: ((Bool) -> Void)?
+    var onMissionControlStateChanged: ((Bool) -> Void)?
+    var onMissionControlAssistantSuppressionChanged: ((Bool) -> Void)?
     private var desktopTransitionPhase: DesktopTransitionPhase = .idle
     private var desktopTransitionGeneration = 0
     private var holdLatched = false
@@ -509,6 +540,7 @@ final class DockWatcher {
     private var dockDisplayHandoffTrigger: DockDisplayHandoffTrigger = .activation
     private var dockDisplayHoverCooldownUntil = [CGDirectDisplayID: Date]()
     private var dockDisplayHandoffGeneration = 0
+    private var dockDisplayHandoffDidPulse = false
     private var lastEvaluatedDisplayID: CGDirectDisplayID?
     private var lastEvaluatedWindowState: DisplayWindowState?
     private var cachedIgnoredBundleIdentifiers = Set<String>()
@@ -518,6 +550,7 @@ final class DockWatcher {
     // as remembering `true`: neither NSRunningApplication nor prefix matching
     // needs to run again until the process or blacklist actually changes.
     private var cachedBlacklistStatusByPID = [pid_t: Bool]()
+    private var cachedAppExtensionStatusByPID = [pid_t: Bool]()
     private var lastCommandedDockVisibility: Bool?
     private var lastToggleTime = Date.distantPast
     private(set) var isRunning = false
@@ -544,12 +577,12 @@ final class DockWatcher {
     // this runs. One fast tick is enough to let the selected app reach the
     // front without leaving the Dock visible for nearly another second.
     private let missionControlExitSettleDelay: TimeInterval = 0.12
-    private let missionControlIdleProbeInterval: TimeInterval = 0.35
+    private let missionControlFallbackProbeInterval: TimeInterval = 0.50
     private let missionControlActiveProbeInterval: TimeInterval = 0.12
     private var dockCommandSettleTimeout: TimeInterval = 1.0
     // AX notifications handle normal window changes. This intentionally slow
     // timer is only a backstop for apps that expose incomplete accessibility.
-    private let safetyInterval: TimeInterval   = 2.0
+    private let safetyInterval: TimeInterval   = 10.0
     private let toggleDebounce: TimeInterval   = 0.45   // was 1.00
 
     private static let accessibilityNotifications = [
@@ -656,21 +689,20 @@ final class DockWatcher {
             object: nil
         )
 
-        startPointerDisplayTimer()
+        updatePointerDisplayTracking()
         // Establish Mission Control protection before the first occupancy
         // verdict. Starting or resuming DockAway from inside the overview must
         // not alter the Dock policy from a transitional window snapshot.
         installDockAccessibilityObserver()
         refreshMissionControlState(allowWindowServerFallback: true)
+        updateMissionControlPollTimer()
         evaluateFrontmostApp(quiet: true)
         installAccessibilityObserversForRunningApplications()
         scheduleAccessibilityEvaluation(includeSettleRecheck: true)
+        onRunningStateChanged?(true)
 
         // Slow safety net: catches applications that do not vend one or more
         // AX notifications, plus unusual Window Server transitions.
-        // .common, not the default mode: a scheduledTimer is parked in .default,
-        // which the run loop suspends while it tracks a trackpad gesture — so
-        // this net was asleep for the entire duration of every swipe.
         let timer = Timer(timeInterval: safetyInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             guard (NSApp.delegate as? AppDelegate)?.isQuitting != true else { return }
@@ -679,10 +711,16 @@ final class DockWatcher {
                 return
             }
             self.refreshBlacklistCacheFromDefaults()
-            self.refreshMissionControlState(allowWindowServerFallback: true)
-            self.evaluateFrontmostApp(quiet: true)
+            self.spaceAPI.invalidateDesktopCache()
+            let windowSnapshot = self.onScreenWindowSnapshot()
+            if !self.dockObserverIsHealthy || self.missionControlNeedsBootstrap || self.missionControlIsActive {
+                self.refreshMissionControlState(
+                    allowWindowServerFallback: !self.dockObserverIsHealthy
+                )
+            }
+            self.evaluateFrontmostApp(quiet: true, windowList: windowSnapshot)
         }
-        timer.tolerance = 0.20
+        timer.tolerance = 3.0
         RunLoop.main.add(timer, forMode: .common)
         safetyTimer = timer
 
@@ -733,6 +771,7 @@ final class DockWatcher {
         pendingMissionControlRefresh = nil
         pendingDockObserverRetry?.cancel()
         pendingDockObserverRetry = nil
+        cancelPendingStuckHoverWork(cancelInFlightStep2: true)
         cancelDockDisplayHandoff()
         for retry in pendingObserverRetries.values {
             retry.cancel()
@@ -748,10 +787,15 @@ final class DockWatcher {
         )
         safetyTimer?.invalidate()
         safetyTimer = nil
-        pointerDisplayTimer?.invalidate()
-        pointerDisplayTimer = nil
+        removePointerDisplayMonitors()
+        cachedDisplayFrames.removeAll()
+        missionControlPollTimer?.invalidate()
+        missionControlPollTimer = nil
+        missionControlPollInterval = nil
         visibleHoldDestinationTimer?.invalidate()
         visibleHoldDestinationTimer = nil
+        spaceAPI.invalidateDesktopCache()
+        cachedAppExtensionStatusByPID.removeAll(keepingCapacity: true)
         lastPointerDisplayID = nil
         pointerOnlyEmptyDisplayID = nil
         cachedDockDisplayID = nil
@@ -762,6 +806,7 @@ final class DockWatcher {
         missionControlWindowClose.stop()
         missionControlDesktopCloseButtons.stop()
         missionControlTrackpadContacts = 0
+        onRunningStateChanged?(false)
         desktopTransitionPhase = .idle
         desktopTransitionGeneration += 1
         holdLatched = false
@@ -790,6 +835,7 @@ final class DockWatcher {
     @objc private func spaceDidChange() {
         guard isRunning else { return }
 
+        spaceAPI.invalidateDesktopCache()
         cancelDockDisplayHandoff()
 
         // A Space switch is an intentional interaction with the display under
@@ -1152,6 +1198,7 @@ final class DockWatcher {
     }
 
     @objc private func applicationDidLaunch(_ note: Notification) {
+        spaceAPI.invalidateDesktopCache()
         guard let application = runningApplication(from: note) else { return }
         invalidateProcessCache(for: application.processIdentifier)
         cacheBundleIdentifier(for: application)
@@ -1162,6 +1209,7 @@ final class DockWatcher {
             dockObserverRetryAttempt = 0
             installDockAccessibilityObserver()
             refreshMissionControlState(allowWindowServerFallback: true)
+            updateMissionControlPollTimer()
             scheduleMissionControlRefresh(after: missionControlActiveProbeInterval)
             return
         }
@@ -1176,6 +1224,7 @@ final class DockWatcher {
     }
 
     @objc private func applicationDidTerminate(_ note: Notification) {
+        spaceAPI.invalidateDesktopCache()
         guard let application = runningApplication(from: note) else { return }
 
         let processIdentifier = application.processIdentifier
@@ -1186,6 +1235,7 @@ final class DockWatcher {
             dockObserverRetryAttempt = 0
             removeDockAccessibilityObserver()
             updateMissionControlState(false)
+            updateMissionControlPollTimer()
             return
         }
 
@@ -1220,6 +1270,7 @@ final class DockWatcher {
     private func refreshRunningApplicationCache() {
         cachedBundleIdentifiersByPID.removeAll(keepingCapacity: true)
         cachedBlacklistStatusByPID.removeAll(keepingCapacity: true)
+        cachedAppExtensionStatusByPID.removeAll(keepingCapacity: true)
         for application in NSWorkspace.shared.runningApplications {
             cacheBundleIdentifier(for: application)
         }
@@ -1243,6 +1294,7 @@ final class DockWatcher {
     private func invalidateProcessCache(for processIdentifier: pid_t) {
         cachedBundleIdentifiersByPID.removeValue(forKey: processIdentifier)
         cachedBlacklistStatusByPID.removeValue(forKey: processIdentifier)
+        cachedAppExtensionStatusByPID.removeValue(forKey: processIdentifier)
     }
 
     private func bundleIdentifier(for processIdentifier: pid_t) -> String? {
@@ -1260,13 +1312,20 @@ final class DockWatcher {
         return bundleIdentifier
     }
 
-    private static func isAppExtensionProcess(_ processIdentifier: pid_t) -> Bool {
+    private func isAppExtensionProcess(_ processIdentifier: pid_t) -> Bool {
         guard processIdentifier > 0 else { return false }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        guard proc_pidpath(processIdentifier, &path, UInt32(path.count)) > 0 else {
-            return false
+        if let cached = cachedAppExtensionStatusByPID[processIdentifier] {
+            return cached
         }
-        return String(cString: path).contains(".appex/Contents/MacOS/")
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let isExtension: Bool
+        if proc_pidpath(processIdentifier, &path, UInt32(path.count)) > 0 {
+            isExtension = String(cString: path).contains(".appex/Contents/MacOS/")
+        } else {
+            isExtension = false
+        }
+        cachedAppExtensionStatusByPID[processIdentifier] = isExtension
+        return isExtension
     }
 
     private func isProcessBlacklisted(_ processIdentifier: pid_t) -> Bool {
@@ -1348,6 +1407,12 @@ final class DockWatcher {
         nextMissionControlProbeAt = .distantPast
     }
 
+    private var dockObserverIsHealthy: Bool {
+        dockAccessibilityObservation?.registeredApplicationNotifications.contains(
+            kAXSelectedChildrenChangedNotification
+        ) == true
+    }
+
     private func registerDockMissionControlNotificationIfNeeded(
         for observation: DockWatcherAXObservation
     ) {
@@ -1357,6 +1422,7 @@ final class DockWatcher {
             pendingDockObserverRetry?.cancel()
             pendingDockObserverRetry = nil
             dockObserverRetryAttempt = 0
+            updateMissionControlPollTimer()
             return
         }
 
@@ -1383,6 +1449,7 @@ final class DockWatcher {
         default:
             scheduleDockObserverRetry()
         }
+        updateMissionControlPollTimer()
     }
 
     private func scheduleDockObserverRetry() {
@@ -1458,6 +1525,37 @@ final class DockWatcher {
         )
     }
 
+    private func updateMissionControlPollTimer() {
+        let needsRapidProbe = isDesktopTransitionProtected
+            || isHoldingHidden
+            || isHoldingVisible
+            || missionControlIsActive
+            || missionControlNeedsBootstrap
+        let needsFallbackProbe = !dockObserverIsHealthy
+        guard isRunning, needsRapidProbe || needsFallbackProbe else {
+            missionControlPollTimer?.invalidate()
+            missionControlPollTimer = nil
+            missionControlPollInterval = nil
+            return
+        }
+
+        let targetInterval = needsRapidProbe
+            ? missionControlActiveProbeInterval
+            : missionControlFallbackProbeInterval
+        if missionControlPollTimer != nil, missionControlPollInterval == targetInterval {
+            return
+        }
+        missionControlPollTimer?.invalidate()
+        missionControlPollInterval = targetInterval
+        let timer = Timer(timeInterval: targetInterval, repeats: true) { [weak self] _ in
+            guard let self, self.isRunning else { return }
+            self.refreshMissionControlStateIfNeeded()
+        }
+        timer.tolerance = needsRapidProbe ? 0.02 : 0.10
+        RunLoop.main.add(timer, forMode: .common)
+        missionControlPollTimer = timer
+    }
+
     private func refreshMissionControlStateIfNeeded() {
         let now = Date()
         guard now >= nextMissionControlProbeAt else { return }
@@ -1465,12 +1563,14 @@ final class DockWatcher {
         let needsRapidProbe = isDesktopTransitionProtected
             || isHoldingHidden
             || isHoldingVisible
+            || missionControlIsActive
+            || missionControlNeedsBootstrap
         let interval = needsRapidProbe
             ? missionControlActiveProbeInterval
-            : missionControlIdleProbeInterval
+            : missionControlFallbackProbeInterval
         nextMissionControlProbeAt = now.addingTimeInterval(interval)
         refreshMissionControlState(
-            allowWindowServerFallback: needsRapidProbe
+            allowWindowServerFallback: needsRapidProbe || !dockObserverIsHealthy
         )
     }
 
@@ -1509,6 +1609,7 @@ final class DockWatcher {
                 missionControlNeedsBootstrap = false
                 updateMissionControlState(snapshot)
             }
+            updateMissionControlPollTimer()
             return
         }
 
@@ -1528,12 +1629,14 @@ final class DockWatcher {
             guard let isActive = result.resolve(windowServer: fallback) else {
                 // Both sources are uncertain. Keep protection and retry on
                 // the existing timer instead of publishing a false exit.
+                self.updateMissionControlPollTimer()
                 return
             }
             let wasBootstrapping = self.missionControlNeedsBootstrap
             self.missionControlNeedsBootstrap = false
             self.missionControlFallbackRequested = false
             self.updateMissionControlState(isActive)
+            self.updateMissionControlPollTimer()
             if wasBootstrapping {
                 self.scheduleAccessibilityEvaluation(includeSettleRecheck: true)
             }
@@ -1543,6 +1646,11 @@ final class DockWatcher {
     // Tahoe and the current beta expose a WindowManager "Spaces Bar" at
     // layer 14 only for Mission Control (not App Exposé or Show Desktop).
     // This is an undocumented fallback used only when AX is late or unavailable.
+    private func onScreenWindowSnapshot() -> [[String: Any]]? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        return CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+    }
+
     private func missionControlWindowServerStateSnapshot() -> Bool? {
         let options: CGWindowListOption = [.optionOnScreenOnly]
         guard let windows = CGWindowListCopyWindowInfo(
@@ -1569,7 +1677,12 @@ final class DockWatcher {
     }
 
     func missionControlTrackpadMotionDetected(_ motion: MultitouchWatcher.FourFingerMotion) {
-        guard isRunning && missionControlIsActive else { return }
+        guard isRunning else { return }
+        if motion == .upward, !missionControlIsActive {
+            refreshMissionControlState(allowWindowServerFallback: true)
+            scheduleMissionControlRefresh(after: missionControlActiveProbeInterval)
+        }
+        guard missionControlIsActive else { return }
         switch motion {
         case .downward:
             missionControlWindowClose.handleDownwardSwipe()
@@ -1592,6 +1705,7 @@ final class DockWatcher {
     private func updateMissionControlState(_ isActive: Bool) {
         guard missionControlIsActive != isActive else { return }
 
+        spaceAPI.invalidateDesktopCache()
         missionControlIsActive = isActive
         let enableAssistants = isActive && !suppressMissionControlAssistants
         missionControlWindowClose.setActive(enableAssistants)
@@ -1605,6 +1719,7 @@ final class DockWatcher {
 
         if isActive {
             cancelDockDisplayHandoff()
+            cancelPendingStuckHoverWork(cancelInFlightStep2: true)
             // A brief false AX/WindowServer edge may already have scheduled an
             // exit finish. Mission Control is authoritative again, so retire
             // that stale landing work before it can clear transition state.
@@ -1631,6 +1746,8 @@ final class DockWatcher {
             desktopTransitionPhase = .settling
             scheduleDesktopTransitionFinish(after: missionControlExitSettleDelay)
         }
+        updateMissionControlPollTimer()
+        onMissionControlStateChanged?(isActive)
     }
 
     // MARK: - Pointer Display Tracking
@@ -1651,46 +1768,74 @@ final class DockWatcher {
     }
 
     // Changing which display is under the pointer changes DockAway's target,
-    // even when no application or AX event occurs. This timer is intentionally
-    // cheap: it compares one display ID and scans windows only on a transition.
-    private func startPointerDisplayTimer() {
-        lastPointerDisplayID = displayIDUnderPointer()
-
-        let timer = Timer(timeInterval: pointerDisplayInterval, repeats: true) {
-            [weak self] _ in
-            guard let self, self.isRunning else { return }
-
-            self.refreshMissionControlStateIfNeeded()
-            let displayID = self.displayIDUnderPointer()
-            let displayChanged = displayID != self.lastPointerDisplayID
-            self.lastPointerDisplayID = displayID
-
-            if self.isDesktopTransitionProtected {
-                return
-            }
-
-            guard displayChanged else { return }
-            self.evaluateFrontmostApp(
-                quiet: true,
-                pointerDisplayChanged: true
-            )
+    // even when no application or AX event occurs. On single-display Macs the
+    // display ID can never change, so pointer monitoring stays completely off.
+    private func removePointerDisplayMonitors() {
+        if let monitor = pointerDisplayGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerDisplayGlobalMonitor = nil
         }
-        // Pointer/display changes are not latency-sensitive enough to require
-        // every 120 ms wakeup exactly on schedule. Let macOS coalesce nearby
-        // work without changing the polling interval or gesture behavior.
-        timer.tolerance = 0.02
-        RunLoop.main.add(timer, forMode: .common)
-        pointerDisplayTimer = timer
+        if let monitor = pointerDisplayLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerDisplayLocalMonitor = nil
+        }
+        lastPointerDisplayFrame = nil
+    }
+
+    private func updatePointerDisplayTracking() {
+        cachedDisplayFrames = NSScreen.screens.compactMap { screen in
+            screen.displayID.map { ($0, screen.frame) }
+        }
+        lastPointerDisplayID = displayIDUnderPointer()
+        lastPointerDisplayFrame = cachedDisplayFrames.first { $0.id == lastPointerDisplayID }?.frame
+        guard isRunning, cachedDisplayFrames.count > 1 else {
+            removePointerDisplayMonitors()
+            return
+        }
+        guard pointerDisplayGlobalMonitor == nil else { return }
+
+        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        pointerDisplayGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] _ in
+            self?.handlePointerDisplayEvent()
+        }
+        pointerDisplayLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            self?.handlePointerDisplayEvent()
+            return event
+        }
+    }
+
+    private func handlePointerDisplayEvent() {
+        guard isRunning else { return }
+        let mouseLocation = NSEvent.mouseLocation
+        if let frame = lastPointerDisplayFrame, frame.contains(mouseLocation) {
+            return
+        }
+        let matched = cachedDisplayFrames.first { $0.frame.contains(mouseLocation) }
+        let displayID = matched?.id ?? displayIDUnderPointer()
+        lastPointerDisplayFrame = matched?.frame ?? cachedDisplayFrames.first { $0.id == displayID }?.frame
+        let displayChanged = displayID != lastPointerDisplayID
+        lastPointerDisplayID = displayID
+
+        if isDesktopTransitionProtected {
+            return
+        }
+
+        guard displayChanged else { return }
+        evaluateFrontmostApp(
+            quiet: true,
+            pointerDisplayChanged: true
+        )
     }
 
     @objc private func screenParametersDidChange() {
+        spaceAPI.invalidateDesktopCache()
         cancelDockDisplayHandoff()
         horizontalSpacePrediction = nil
         pointerOnlyEmptyDisplayID = nil
         cachedDockDisplayID = nil
         dockDisplayCacheValidUntil = .distantPast
         dockDisplayHoverCooldownUntil.removeAll(keepingCapacity: true)
-        lastPointerDisplayID = displayIDUnderPointer()
+        updatePointerDisplayTracking()
         scheduleAccessibilityEvaluation(includeSettleRecheck: true)
     }
 
@@ -1919,13 +2064,15 @@ final class DockWatcher {
     // Re-checks whatever app macOS currently reports as frontmost.
     private func evaluateFrontmostApp(
         quiet: Bool,
-        pointerDisplayChanged: Bool = false
+        pointerDisplayChanged: Bool = false,
+        windowList: [[String: Any]]? = nil
     ) {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        guard let app = FrontmostAppTracker.shared.frontmostApplication else { return }
         evaluate(
             app: app,
             quiet: quiet,
-            pointerDisplayChanged: pointerDisplayChanged
+            pointerDisplayChanged: pointerDisplayChanged,
+            windowList: windowList
         )
     }
 
@@ -1938,7 +2085,8 @@ final class DockWatcher {
         quiet: Bool,
         pointerDisplayChanged: Bool = false,
         applicationActivated: Bool = false,
-        finderActivated: Bool = false
+        finderActivated: Bool = false,
+        windowList: [[String: Any]]? = nil
     ) {
         guard isRunning, !isWindowMovementSettling else { return }
 
@@ -1960,7 +2108,8 @@ final class DockWatcher {
         let activeDisplay = CGDisplayBounds(activeDisplayID)
         // A failed WindowServer read is not evidence of an empty desktop.
         // Preserve the last confirmed decision; the safety timer will retry.
-        guard let windowState = displayWindowState(on: activeDisplay) else { return }
+        guard let snapshot = windowList ?? onScreenWindowSnapshot(),
+              let windowState = classifyWindowState(in: snapshot, on: activeDisplay) else { return }
         lastEvaluatedDisplayID = activeDisplayID
         lastEvaluatedWindowState = windowState
 
@@ -2048,7 +2197,7 @@ final class DockWatcher {
         }
 
         let isFinderOnDesktop = app.bundleIdentifier == "com.apple.finder"
-            && !finderHasNormalWindow(on: activeDisplay)
+            && !finderHasNormalWindow(on: activeDisplay, windowList: snapshot)
         let label = isFinderOnDesktop ? "Desktop" : (app.localizedName ?? bundleID)
         // DockAway comes to the front while its own menu or windows are open,
         // so the menu keeps naming the app that was in use.
@@ -2114,17 +2263,18 @@ final class DockWatcher {
     // small edge overlap is ignored so window shadows across a monitor boundary
     // cannot hide the Dock.
     private func displayWindowState(on displayBounds: CGRect) -> DisplayWindowState? {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+        guard let list = onScreenWindowSnapshot() else {
             return nil
         }
 
         return classifyWindowState(in: list, on: displayBounds) ?? .empty
     }
 
-    private func finderHasNormalWindow(on displayBounds: CGRect) -> Bool {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+    private func finderHasNormalWindow(
+        on displayBounds: CGRect,
+        windowList: [[String: Any]]? = nil
+    ) -> Bool {
+        guard let list = windowList ?? onScreenWindowSnapshot() else {
             return false
         }
         for info in list {
@@ -2207,7 +2357,7 @@ final class DockWatcher {
                 // extension's window "on screen" when the host is minimized
                 // (System Settings' Wallpaper pane), which would keep the
                 // Dock hidden on an empty desktop.
-                if let ownerPID, Self.isAppExtensionProcess(ownerPID) { continue }
+                if let ownerPID, isAppExtensionProcess(ownerPID) { continue }
 
                 let candidateState: DisplayWindowState
                 if let ownerPID, isProcessBlacklisted(ownerPID) {
@@ -2482,7 +2632,7 @@ final class DockWatcher {
         frontmostBundleIdentifier: String,
         trigger: DockDisplayHandoffTrigger = .activation
     ) -> Bool {
-        cancelDockDisplayHandoff()
+        cancelDockDisplayHandoff(clearPulseHoverIfNeeded: false)
 
         guard
             let pointerSnapshot = pointerDisplaySnapshot(),
@@ -2676,6 +2826,11 @@ final class DockWatcher {
                     "  ✅ Dock display handoff confirmed → showing on focused display"
                 )
                 self.setDockVisible(true)
+                if self.pendingPostToggleHoverClear == nil {
+                    _ = DockStuckHoverController.shared.clearStaleDockHover(
+                        on: CGDisplayBounds(targetDisplayID)
+                    )
+                }
                 return
             }
 
@@ -2686,7 +2841,7 @@ final class DockWatcher {
             if attempt < 3 {
                 if self.dockDisplayHandoffTrigger == .activation,
                    !self.postDockEdgePulse(to: targetDisplayID) {
-                    self.finishDockDisplayHandoff()
+                    self.finishDockDisplayHandoff(clearPulseHoverIfNeeded: true)
                     return
                 }
                 self.scheduleDockDisplayHandoffCheck(
@@ -2699,7 +2854,7 @@ final class DockWatcher {
                 return
             }
 
-            self.finishDockDisplayHandoff()
+            self.finishDockDisplayHandoff(clearPulseHoverIfNeeded: true)
             dockAwayDebugLog(
                 "  ⚠️ Dock display handoff was not confirmed → leaving Dock hidden"
             )
@@ -2770,8 +2925,7 @@ final class DockWatcher {
         source.localEventsSuppressionInterval = 0
 
         let bounds = CGDisplayBounds(targetDisplayID)
-        let orientation = UserDefaults(suiteName: "com.apple.dock")?
-            .string(forKey: "orientation") ?? "bottom"
+        let orientation = DockStuckHoverPolicy.currentDockOrientation()
         let horizontalPosition = min(
             max(pointerLocation.x, bounds.minX + 24),
             bounds.maxX - 24
@@ -2824,6 +2978,7 @@ final class DockWatcher {
         for event in events {
             event.post(tap: .cghidEventTap)
         }
+        dockDisplayHandoffDidPulse = true
 
         let restoreResult = CGWarpMouseCursorPosition(pointerLocation)
         if restoreResult != .success {
@@ -2833,7 +2988,9 @@ final class DockWatcher {
         return true
     }
 
-    private func finishDockDisplayHandoff() {
+    private func finishDockDisplayHandoff(clearPulseHoverIfNeeded: Bool = false) {
+        let hadPulse = dockDisplayHandoffDidPulse
+        let previousTargetID = dockDisplayHandoffTargetID
         pendingDockDisplayHandoffWork?.cancel()
         pendingDockDisplayHandoffWork = nil
         dockDisplayHandoffTargetID = nil
@@ -2841,11 +2998,26 @@ final class DockWatcher {
         dockDisplayHandoffExpectedState = nil
         dockDisplayHandoffExpectedBundleIdentifier = nil
         dockDisplayHandoffTrigger = .activation
+        dockDisplayHandoffDidPulse = false
+
+        if clearPulseHoverIfNeeded, hadPulse, isRunning, !missionControlIsActive {
+            cachedDockDisplayID = nil
+            dockDisplayCacheValidUntil = .distantPast
+            let bounds: CGRect
+            if let dockDisplayID = dockAssignedDisplayID() {
+                bounds = CGDisplayBounds(dockDisplayID)
+            } else if let previousTargetID {
+                bounds = CGDisplayBounds(previousTargetID)
+            } else {
+                bounds = dockDisplayBoundsForHoverClear()
+            }
+            _ = DockStuckHoverController.shared.clearStaleDockHover(on: bounds)
+        }
     }
 
-    private func cancelDockDisplayHandoff() {
+    private func cancelDockDisplayHandoff(clearPulseHoverIfNeeded: Bool = true) {
         dockDisplayHandoffGeneration += 1
-        finishDockDisplayHandoff()
+        finishDockDisplayHandoff(clearPulseHoverIfNeeded: clearPulseHoverIfNeeded)
     }
 
     // MARK: - Public Helpers
@@ -3308,6 +3480,7 @@ final class DockWatcher {
                !self.isHoldingHidden {
                 self.hiddenHoldReason = nil
             }
+            self.updateMissionControlPollTimer()
             self.cancelTransientDecisionWork()
             self.evaluateFrontmostApp(quiet: true)
         }
@@ -3425,8 +3598,10 @@ final class DockWatcher {
     }
 
     private func dockIsActuallyShown() -> Bool {
-        let isShown = !(UserDefaults(suiteName: "com.apple.dock")?
-            .bool(forKey: "autohide") ?? false)
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let isHidden = (CFPreferencesCopyAppValue("autohide" as CFString, domain) as? NSNumber)?.boolValue ?? false
+        let isShown = !isHidden
         if isShown {
             for screen in NSScreen.screens {
                 guard let displayID = screen.displayID,
@@ -3459,7 +3634,83 @@ final class DockWatcher {
             lastToggleTime = Date()
             lastCommandedDockVisibility = visible
             postDockVisibility(visible)
+            schedulePostToggleStuckHoverHandling(towardVisible: visible)
         }
+    }
+
+    private func cancelPendingStuckHoverWork(cancelInFlightStep2: Bool = false) {
+        pendingPostToggleHoverClear?.cancel()
+        pendingPostToggleHoverClear = nil
+        pendingPostHideVerification?.cancel()
+        pendingPostHideVerification = nil
+        if cancelInFlightStep2 {
+            DockStuckHoverController.shared.cancel()
+        }
+    }
+
+    private func dockDisplayBoundsForHoverClear() -> CGRect {
+        let displayID = dockAssignedDisplayID() ?? displayIDUnderPointer()
+        let bounds = CGDisplayBounds(displayID)
+        if !bounds.isNull, !bounds.isEmpty, bounds.width > 0, bounds.height > 0 {
+            return bounds
+        }
+        return CGDisplayBounds(CGMainDisplayID())
+    }
+
+    private func schedulePostToggleStuckHoverHandling(towardVisible visible: Bool) {
+        cancelPendingStuckHoverWork(cancelInFlightStep2: true)
+
+        let clearDelay = visible
+            ? DockStuckHoverPolicy.postShowClearDelay
+            : DockStuckHoverPolicy.postHideClearDelay
+        let clearWork = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning, !self.missionControlIsActive else { return }
+            self.pendingPostToggleHoverClear = nil
+            let dockBounds = self.dockDisplayBoundsForHoverClear()
+            _ = DockStuckHoverController.shared.clearStaleDockHover(on: dockBounds)
+        }
+        pendingPostToggleHoverClear = clearWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + clearDelay, execute: clearWork)
+
+        guard !visible else { return }
+
+        let verifyWork = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.isRunning,
+                  !self.autoHidePaused,
+                  !self.missionControlIsActive else { return }
+            self.pendingPostHideVerification = nil
+
+            let isShown = self.dockIsActuallyShown()
+            guard !isShown else { return }
+
+            guard let onScreen = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly],
+                kCGNullWindowID
+            ) as? [[String: Any]],
+                  let pointer = CGEvent(source: nil)?.location else { return }
+
+            let dockBounds = DockStuckHoverPolicy.dockDisplayBounds(in: onScreen)
+                ?? self.dockDisplayBoundsForHoverClear()
+            let orientation = DockStuckHoverPolicy.currentDockOrientation()
+            guard DockStuckHoverPolicy.shouldRecoverStuckDockAfterHide(
+                autohideEnabled: true,
+                onScreenWindows: onScreen,
+                pointer: pointer,
+                dockDisplayBounds: dockBounds,
+                orientation: orientation,
+                pressedMouseButtons: NSEvent.pressedMouseButtons,
+                isMissionControlActive: self.missionControlIsActive
+            ) else { return }
+
+            dockAwayDebugLog("  🩹 Dock remained visible after HIDE with pointer outside band → clearing stale hover")
+            _ = DockStuckHoverController.shared.clearStaleDockHover(on: dockBounds)
+        }
+        pendingPostHideVerification = verifyWork
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + DockStuckHoverPolicy.postHideVerifyDelay,
+            execute: verifyWork
+        )
     }
 
     /// Brings a hidden Dock back when auto-hide is paused, the one Dock
@@ -3526,6 +3777,10 @@ final class DockWatcher {
     /// The ordinary windows on a desktop, including one that isn't showing.
     func windowIDs(onDesktop spaceID: UInt64) -> [CGWindowID]? {
         spaceAPI.windowIDs(on: spaceID)
+    }
+
+    func invalidateDesktopSelectionCache() {
+        spaceAPI.invalidateDesktopCache()
     }
 
     func desktopSelection(on displayID: CGDirectDisplayID) -> DesktopSelectionSnapshot? {

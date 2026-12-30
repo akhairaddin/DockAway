@@ -12,8 +12,12 @@ final class ScreenshotClipboardManager {
 
     private var directorySource: DispatchSourceFileSystemObject?
     private var directoryFileDescriptor: Int32 = -1
+    private var lastDirectoryInode: ino_t = 0
+    private var lastDirectoryModTime = timespec(tv_sec: 0, tv_nsec: 0)
     private var pendingDebounceItem: DispatchWorkItem?
     private var healthCheckTimer: Timer?
+    private static let healthCheckInterval: TimeInterval = 60.0
+    private static let healthCheckTolerance: TimeInterval = 15.0
     private var processedFileIdentifiers = Set<String>()
     private var recentProcessedOrder: [String] = []
     private var captureAnchorMouseLocation: NSPoint?
@@ -59,16 +63,30 @@ final class ScreenshotClipboardManager {
         didSet {
             guard isPaused != oldValue else { return }
             if isActive { startMonitoring() } else { stopMonitoring() }
-            thumbnailSuppression.update(clipboardEnabled: isActive)
+            thumbnailSuppression.update(clipboardEnabled: isEnabled && !isPaused)
         }
     }
 
-    /// Turned on and not paused.
-    private var isActive: Bool { isEnabled && !isPaused }
+    private var isSuspended = false
+
+    /// Temporary lock/sleep suspension: stops filesystem monitoring and the
+    /// safety timer without disturbing the user's thumbnail preference.
+    func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
+        isSuspended = suspended
+        if isActive {
+            startMonitoring()
+        } else {
+            stopMonitoring()
+        }
+    }
+
+    /// Turned on, not paused, and not suspended for lock/sleep.
+    private var isActive: Bool { isEnabled && !isPaused && !isSuspended }
 
     /// Re-applies Copy Instantly, noticing if the user turned the thumbnail back on.
     func updateThumbnailSuppression() {
-        thumbnailSuppression.update(clipboardEnabled: isActive)
+        thumbnailSuppression.update(clipboardEnabled: isEnabled && !isPaused)
     }
 
     /// Returns the thumbnail to the user's own setting, for when DockAway quits.
@@ -93,16 +111,24 @@ final class ScreenshotClipboardManager {
         self.directoryFileDescriptor = fd
         self.watchedDirectoryURL = folderURL
         self.isMonitoring = true
+        recordDirectoryState(for: folderURL.path)
 
         populateExistingFiles(in: folderURL, scan: scanGeneration)
 
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: [.write, .extend, .attrib],
+            eventMask: [.write, .extend, .attrib, .rename, .delete, .link],
             queue: .main
         )
         source.setEventHandler { [weak self] in
-            self?.handleDirectoryChange()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let flags = DispatchSource.FileSystemEvent(rawValue: self.directorySource?.data ?? 0)
+                if flags.contains(.rename) || flags.contains(.delete) {
+                    self.validateWatchedDirectory()
+                }
+                self.handleDirectoryChange()
+            }
         }
         source.setCancelHandler {
             close(fd)
@@ -132,8 +158,31 @@ final class ScreenshotClipboardManager {
         }
 
         watchedDirectoryURL = nil
+        lastDirectoryInode = 0
+        lastDirectoryModTime = timespec(tv_sec: 0, tv_nsec: 0)
         isMonitoring = false
         dockAwayDebugLog("ScreenshotClipboardManager: Monitoring stopped")
+    }
+
+    private func recordDirectoryState(for path: String) {
+        var st = stat()
+        if stat(path, &st) == 0 {
+            lastDirectoryInode = st.st_ino
+            lastDirectoryModTime = st.st_mtimespec
+        }
+    }
+
+    private func directoryStateChanged(for path: String) -> Bool {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return true }
+        let changed = st.st_ino != lastDirectoryInode
+            || st.st_mtimespec.tv_sec != lastDirectoryModTime.tv_sec
+            || st.st_mtimespec.tv_nsec != lastDirectoryModTime.tv_nsec
+        if changed {
+            lastDirectoryInode = st.st_ino
+            lastDirectoryModTime = st.st_mtimespec
+        }
+        return changed
     }
 
     func validateWatchedDirectory() {
@@ -141,10 +190,21 @@ final class ScreenshotClipboardManager {
         let currentURL = Self.currentScreenshotDirectoryURL()
         if currentURL != watchedDirectoryURL {
             startMonitoring()
+        } else if directoryFileDescriptor >= 0 {
+            var pathStat = stat()
+            var fdStat = stat()
+            if stat(currentURL.path, &pathStat) != 0
+                || fstat(directoryFileDescriptor, &fdStat) != 0
+                || pathStat.st_ino != fdStat.st_ino {
+                startMonitoring()
+            }
         }
     }
 
     private func handleDirectoryChange() {
+        if let path = watchedDirectoryURL?.path {
+            recordDirectoryState(for: path)
+        }
         if captureAnchorMouseLocation == nil {
             captureAnchorMouseLocation = NSEvent.mouseLocation
         }
@@ -159,15 +219,17 @@ final class ScreenshotClipboardManager {
 
     private func startHealthCheckTimer() {
         healthCheckTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.healthCheckInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.isActive else { return }
                 self.validateWatchedDirectory()
                 self.updateThumbnailSuppression()
-                self.checkForNewScreenshots()
+                if let path = self.watchedDirectoryURL?.path, self.directoryStateChanged(for: path) {
+                    self.checkForNewScreenshots()
+                }
             }
         }
-        timer.tolerance = 2.0
+        timer.tolerance = Self.healthCheckTolerance
         healthCheckTimer = timer
     }
 
@@ -191,9 +253,12 @@ final class ScreenshotClipboardManager {
     /// Recent screenshots in the folder: files modified in the last 15 seconds
     /// that macOS tagged as screenshots or that have a screenshot name.
     nonisolated static func recentScreenshots(in folderURL: URL, now: Date) -> [(url: URL, identifier: String, date: Date)] {
+        let resourceKeys: [URLResourceKey] = [
+            .contentModificationDateKey, .creationDateKey, .fileSizeKey, .isRegularFileKey
+        ]
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: folderURL,
-            includingPropertiesForKeys: nil,
+            includingPropertiesForKeys: resourceKeys,
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
@@ -201,7 +266,7 @@ final class ScreenshotClipboardManager {
         for fileURL in contents {
             let fileName = fileURL.lastPathComponent
             guard isSupportedImage(fileName: fileName),
-                  let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey, .fileSizeKey, .isRegularFileKey]),
+                  let values = try? fileURL.resourceValues(forKeys: Set(resourceKeys)),
                   values.isRegularFile == true,
                   let fileSize = values.fileSize, fileSize > 0 else { continue }
             let fileDate = values.contentModificationDate ?? values.creationDate ?? .distantPast
@@ -400,25 +465,27 @@ final class ScreenshotClipboardManager {
 
     /// The clipboard data for an image file, original format first.
     nonisolated static func pasteboardRepresentations(for url: URL) -> [(NSPasteboard.PasteboardType, Data)]? {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        var representations: [(NSPasteboard.PasteboardType, Data)] = []
-        switch url.pathExtension.lowercased() {
-        case "png": representations.append((.png, data))
-        case "jpg", "jpeg": representations.append((.init("public.jpeg"), data))
-        case "heic": representations.append((.init("public.heic"), data))
-        case "tiff", "tif": representations.append((.tiff, data))
-        default: break
-        }
-        if let image = NSImage(data: data), let tiff = image.tiffRepresentation {
-            representations.removeAll { $0.0 == .tiff }
-            representations.append((.tiff, tiff))
-            if !representations.contains(where: { $0.0 == .png }),
-               let bitmap = NSBitmapImageRep(data: tiff),
-               let png = bitmap.representation(using: .png, properties: [:]) {
-                representations.append((.png, png))
+        autoreleasepool {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+            var representations: [(NSPasteboard.PasteboardType, Data)] = []
+            switch url.pathExtension.lowercased() {
+            case "png": representations.append((.png, data))
+            case "jpg", "jpeg": representations.append((.init("public.jpeg"), data))
+            case "heic": representations.append((.init("public.heic"), data))
+            case "tiff", "tif": representations.append((.tiff, data))
+            default: break
             }
+            if let image = NSImage(data: data), let tiff = image.tiffRepresentation {
+                representations.removeAll { $0.0 == .tiff }
+                representations.append((.tiff, tiff))
+                if !representations.contains(where: { $0.0 == .png }),
+                   let bitmap = NSBitmapImageRep(data: tiff),
+                   let png = bitmap.representation(using: .png, properties: [:]) {
+                    representations.append((.png, png))
+                }
+            }
+            return representations
         }
-        return representations
     }
 
     func isProcessed(fileIdentifier: String) -> Bool {

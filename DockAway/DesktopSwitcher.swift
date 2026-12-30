@@ -292,6 +292,7 @@ final class DesktopSwitcher {
         forceDirectJump: Bool = false,
         allowDirectJump: Bool = true,
         canUseDirectDesktopShortcut: Bool = false,
+        allowHeldOption: Bool = false,
         snapshot: @escaping () -> DesktopSelectionSnapshot?,
         teleport: @escaping (UInt64, UInt64) async -> Bool = { _, _ in false },
         instantSwipe: ((Bool) async -> Bool)? = nil,
@@ -342,12 +343,15 @@ final class DesktopSwitcher {
                 return
             }
             if usesDirectTeleport {
+                let blockedModifiers: CGEventFlags = allowHeldOption
+                    ? [.maskCommand, .maskControl, .maskShift]
+                    : [.maskCommand, .maskControl, .maskAlternate, .maskShift]
                 guard let live = snapshot(), live.displayID == initial.displayID,
                       live.orderedSpaceIDs == initial.orderedSpaceIDs,
                       (live.currentID == initial.currentID || forceDirectJump),
                       (forceDirectJump || Self.pointerIsOnDisplay(initial.displayID)),
                       NSEvent.pressedMouseButtons == 0,
-                      DesktopNavigationInput.hardwareModifiers.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty else {
+                      DesktopNavigationInput.hardwareModifiers.intersection(blockedModifiers).isEmpty else {
                     self.finishSwitching(id: currentSwitchID, with: "The desktop layout or input changed. Open the menu and try again.", completion: completion)
                     return
                 }
@@ -799,6 +803,17 @@ final class DesktopWallpaperThumbnails {
         storeCheckedAt = -1
     }
 
+    func purgeCaches() {
+        thumbnails.removeAll()
+        recentURLs.removeAll()
+        failed.removeAll()
+        spaceUUIDs = ([:], -1)
+        store = nil
+        storeModified = nil
+        storeRead = false
+        storeCheckedAt = -1
+    }
+
     /// Triggers an immediate off-main-thread thumbnail read for the current
     /// desktop on each display so macOS presents any needed folder permission
     /// prompt right after the person clicks Proceed.
@@ -1014,18 +1029,26 @@ final class DesktopWallpaperThumbnails {
 
     /// A slight blur, about a point and a half once the picture is in its box.
     private nonisolated static func blurred(_ image: CGImage) -> CGImage? {
-        let source = CIImage(cgImage: image)
-        let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: 2.4).cropped(to: source.extent)
-        return CIContext(options: [.cacheIntermediates: false]).createCGImage(blurred, from: source.extent)
+        autoreleasepool {
+            let source = CIImage(cgImage: image)
+            let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: 2.4).cropped(to: source.extent)
+            let context = CIContext(options: [
+                .useSoftwareRenderer: true,
+                .cacheIntermediates: false
+            ])
+            return context.createCGImage(blurred, from: source.extent)
+        }
     }
 
     private nonisolated static func thumbnail(at url: URL) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 192
-        ] as CFDictionary)
+        autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 192
+            ] as CFDictionary)
+        }
     }
 }
 

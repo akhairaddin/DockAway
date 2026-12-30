@@ -9,28 +9,37 @@ final class RainbowAppleMenuBarController {
     private static let appleLogoLeadingOffset: CGFloat = 17.5
     private static let appleGlyphDrawOrigin = CGPoint(x: 2.5, y: 4.5)
     private static let appleMenuTitleFieldHeight: CGFloat = 14.091796875
-    private static let pollInterval: TimeInterval = 0.25
+    private static let autoHidePollReason = "rainbowApple-autohide"
+    private static let autoHidePollInterval: TimeInterval = 0.35
 
     var isSuspended: () -> Bool = { false }
     var currentDesktopIsFullscreen: (CGDirectDisplayID) -> Bool = { _ in false }
     var restoreToEveryDesktop: (NSWindow) -> Void = { _ in }
 
+    private let windowSnapshotHub: WindowSnapshotHub
+    private var snapshotToken: WindowSnapshotHub.SubscriptionToken?
     private var isEnabled = false
     private var panelsByDisplayID: [CGDirectDisplayID: RainbowAppleOverlayPanel] = [:]
     private var workspaceNotificationTokens: [NSObjectProtocol] = []
     private var appNotificationTokens: [NSObjectProtocol] = []
     private var distributedNotificationTokens: [NSObjectProtocol] = []
-    private var pollTimer: Timer?
-    private var pollInFlight = false
+    private var externallyAway = false
     private var screenIsLocked = false
     private var displayIsAsleep = false
     private var systemIsAsleep = false
     private var sessionIsActive = true
     private lazy var rainbowAppleImage: NSImage = Self.makeRainbowAppleImage()
 
+    init(windowSnapshotHub: WindowSnapshotHub = .shared) {
+        self.windowSnapshotHub = windowSnapshotHub
+    }
+
     func setEnabled(_ enabled: Bool) {
         guard isEnabled != enabled else {
             if enabled {
+                if !isSystemAway {
+                    subscribeToWindowSnapshots()
+                }
                 refreshOverlays()
             }
             return
@@ -39,15 +48,30 @@ final class RainbowAppleMenuBarController {
         if enabled {
             startObserving()
             refreshOverlays()
+            windowSnapshotHub.noteActivity(burstDuration: 1.0)
         } else {
             stopObserving()
             hideAllOverlays()
         }
     }
 
+    func setSystemAway(_ away: Bool) {
+        guard externallyAway != away else { return }
+        externallyAway = away
+        if away {
+            unsubscribeFromWindowSnapshots()
+            hideAllOverlays()
+        } else if isEnabled && !isSystemAway {
+            subscribeToWindowSnapshots()
+            refreshOverlays()
+            windowSnapshotHub.noteActivity(burstDuration: 1.0)
+        }
+    }
+
     func stop() {
         isEnabled = false
         stopObserving()
+        windowSnapshotHub.setFastPolling(reason: Self.autoHidePollReason, active: false)
         for panel in panelsByDisplayID.values {
             panel.orderOut(nil)
             panel.close()
@@ -55,8 +79,12 @@ final class RainbowAppleMenuBarController {
         panelsByDisplayID.removeAll()
     }
 
+    private var isSystemAway: Bool {
+        externallyAway || screenIsLocked || displayIsAsleep || systemIsAsleep || !sessionIsActive
+    }
+
     private var shouldStepAside: Bool {
-        screenIsLocked || displayIsAsleep || systemIsAsleep || !sessionIsActive || isSuspended()
+        isSystemAway || isSuspended()
     }
 
     private func startObserving() {
@@ -65,41 +93,67 @@ final class RainbowAppleMenuBarController {
               distributedNotificationTokens.isEmpty else { return }
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        let workspaceNames: [NSNotification.Name] = [
-            NSWorkspace.activeSpaceDidChangeNotification,
-            NSWorkspace.didActivateApplicationNotification
-        ]
-        workspaceNotificationTokens = workspaceNames.map { name in
-            workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        workspaceNotificationTokens = [
+            workspaceCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.refreshOverlays()
+                    guard let self else { return }
+                    self.refreshOverlays()
+                    self.windowSnapshotHub.noteActivity(burstDuration: 1.0)
+                }
+            },
+            workspaceCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.windowSnapshotHub.noteActivity(burstDuration: 0.8, immediate: true)
                 }
             }
-        }
+        ]
 
         let sleepWakeHandlers: [(NSNotification.Name, (RainbowAppleMenuBarController) -> Void)] = [
             (NSWorkspace.screensDidSleepNotification, { controller in
                 controller.displayIsAsleep = true
+                controller.unsubscribeFromWindowSnapshots()
                 controller.hideAllOverlays()
             }),
             (NSWorkspace.screensDidWakeNotification, { controller in
                 controller.displayIsAsleep = false
+                if controller.isEnabled && !controller.isSystemAway {
+                    controller.subscribeToWindowSnapshots()
+                    controller.windowSnapshotHub.noteActivity(burstDuration: 1.0)
+                }
                 controller.refreshOverlays()
             }),
             (NSWorkspace.willSleepNotification, { controller in
                 controller.systemIsAsleep = true
+                controller.unsubscribeFromWindowSnapshots()
                 controller.hideAllOverlays()
             }),
             (NSWorkspace.didWakeNotification, { controller in
                 controller.systemIsAsleep = false
+                if controller.isEnabled && !controller.isSystemAway {
+                    controller.subscribeToWindowSnapshots()
+                    controller.windowSnapshotHub.noteActivity(burstDuration: 1.0)
+                }
                 controller.refreshOverlays()
             }),
             (NSWorkspace.sessionDidResignActiveNotification, { controller in
                 controller.sessionIsActive = false
+                controller.unsubscribeFromWindowSnapshots()
                 controller.hideAllOverlays()
             }),
             (NSWorkspace.sessionDidBecomeActiveNotification, { controller in
                 controller.sessionIsActive = true
+                if controller.isEnabled && !controller.isSystemAway {
+                    controller.subscribeToWindowSnapshots()
+                    controller.windowSnapshotHub.noteActivity(burstDuration: 1.0)
+                }
                 controller.refreshOverlays()
             })
         ]
@@ -121,7 +175,9 @@ final class RainbowAppleMenuBarController {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.refreshOverlays()
+                    guard let self else { return }
+                    self.refreshOverlays()
+                    self.windowSnapshotHub.noteActivity(burstDuration: 1.0)
                 }
             }
         ]
@@ -135,6 +191,7 @@ final class RainbowAppleMenuBarController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.screenIsLocked = true
+                self.unsubscribeFromWindowSnapshots()
                 self.hideAllOverlays()
             }
         }
@@ -146,42 +203,34 @@ final class RainbowAppleMenuBarController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.screenIsLocked = false
+                if self.isEnabled && !self.isSystemAway {
+                    self.subscribeToWindowSnapshots()
+                    self.windowSnapshotHub.noteActivity(burstDuration: 1.0)
+                }
                 self.refreshOverlays()
             }
         }
         distributedNotificationTokens = [lockToken, unlockToken]
 
-        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                // Notifications still bring changes at once while scrolling.
-                guard !ScrollActivity.isScrolling else { return }
-                self?.pollOverlaysInBackground()
-            }
+        if !isSystemAway {
+            subscribeToWindowSnapshots()
         }
-        timer.tolerance = 0.05
-        RunLoop.main.add(timer, forMode: .default)
-        pollTimer = timer
     }
 
-    private func pollOverlaysInBackground() {
-        guard isEnabled, !pollInFlight, !ScrollActivity.isScrolling else { return }
-        if shouldStepAside {
-            hideAllOverlays()
-            return
+    private func subscribeToWindowSnapshots() {
+        guard snapshotToken == nil else { return }
+        snapshotToken = windowSnapshotHub.subscribe { [weak self] windows in
+            guard let self, self.isEnabled else { return }
+            self.refreshOverlays(polledWindows: windows, restoreSpaces: false)
         }
-        pollInFlight = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let rawWindows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-            let windows = Self.parseWindows(from: rawWindows)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.pollInFlight = false
-                    guard self.isEnabled, !ScrollActivity.isScrolling else { return }
-                    self.refreshOverlays(polledWindows: windows, restoreSpaces: false)
-                }
-            }
+    }
+
+    private func unsubscribeFromWindowSnapshots() {
+        if let token = snapshotToken {
+            windowSnapshotHub.unsubscribe(token)
+            snapshotToken = nil
         }
+        windowSnapshotHub.setFastPolling(reason: Self.autoHidePollReason, active: false)
     }
 
     private func stopObserving() {
@@ -203,9 +252,7 @@ final class RainbowAppleMenuBarController {
         }
         distributedNotificationTokens.removeAll()
 
-        pollTimer?.invalidate()
-        pollTimer = nil
-        pollInFlight = false
+        unsubscribeFromWindowSnapshots()
     }
 
     func refreshOverlays(
@@ -217,15 +264,23 @@ final class RainbowAppleMenuBarController {
             return
         }
 
-        let allWindows = polledWindows ?? Self.parseWindows(
-            from: CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        )
+        let allWindows = polledWindows ?? WindowSnapshotHub.fetchOnScreenWindows()
         let displays = Self.currentDisplays()
         let displaysByID = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
         let coveredDisplays = MenuBarBlackoutDecision.coveredDisplays(
             displays,
             windows: allWindows,
             excluding: getpid()
+        )
+        let hasAutoHiddenDesktopMenuBar = displays.contains {
+            !currentDesktopIsFullscreen($0.id)
+                && !coveredDisplays.contains($0.id)
+                && $0.menuBarHeight < 1
+        }
+        windowSnapshotHub.setFastPolling(
+            reason: Self.autoHidePollReason,
+            active: hasAutoHiddenDesktopMenuBar,
+            interval: Self.autoHidePollInterval
         )
         let menuBarLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
         let ownPID = getpid()
@@ -279,6 +334,7 @@ final class RainbowAppleMenuBarController {
     }
 
     private func hideAllOverlays() {
+        windowSnapshotHub.setFastPolling(reason: Self.autoHidePollReason, active: false)
         for panel in panelsByDisplayID.values {
             panel.orderOut(nil)
         }
@@ -305,20 +361,6 @@ final class RainbowAppleMenuBarController {
                 height: visible.height
             )
             return MenuBarBlackoutDisplay(id: id, frame: bounds, usableFrame: usable)
-        }
-    }
-
-    nonisolated private static func parseWindows(from list: [[String: Any]]) -> [MenuBarBlackoutWindow] {
-        list.compactMap { info in
-            guard let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsInfo) else { return nil }
-            return MenuBarBlackoutWindow(
-                bounds: bounds,
-                layer: info[kCGWindowLayer as String] as? Int ?? 0,
-                ownerPID: info[kCGWindowOwnerPID as String] as? pid_t ?? 0,
-                alpha: info[kCGWindowAlpha as String] as? Double ?? 1,
-                id: info[kCGWindowNumber as String] as? CGWindowID ?? 0
-            )
         }
     }
 

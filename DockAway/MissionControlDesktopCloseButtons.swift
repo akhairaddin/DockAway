@@ -9,16 +9,30 @@ import ApplicationServices
 @MainActor
 final class MissionControlDesktopCloseButtons {
     static let preferenceKey = "instantMissionControlDesktopCloseButtons"
+    static let fallbackPollInterval: TimeInterval = 1.5
     /// Option, as the keyboard reports it.
     private static let optionKeyCode: CGKeyCode = 58
 
     private var timer: Timer?
+    private var eventTap: EventTap?
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var generation = 0
     /// Each display's desktop strip, in global display coordinates.
     private var strips: [CGRect] = []
     private var stripsCheckedAt: TimeInterval = -.infinity
     private var probing = false
     private var holdingOption = false
+    private var isActive = false
     private let probeQueue = DispatchQueue(label: "com.dockaway.mission-control-close-buttons", qos: .userInitiated)
+
+    nonisolated static func shouldPressOption(
+        pointer: CGPoint,
+        strips: [CGRect],
+        buttonsPressed: UInt
+    ) -> Bool {
+        buttonsPressed == 0 && strips.contains { $0.insetBy(dx: 0, dy: -4).contains(pointer) }
+    }
 
     func setActive(_ active: Bool) {
         if active, UserDefaults.standard.bool(forKey: Self.preferenceKey) {
@@ -30,34 +44,103 @@ final class MissionControlDesktopCloseButtons {
 
     /// Lets go of Option, if it's held, and stops watching.
     func stop() {
+        isActive = false
+        generation &+= 1
         timer?.invalidate()
         timer = nil
+        eventTap?.invalidate()
+        eventTap = nil
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+        globalMonitor = nil
+        localMonitor = nil
         releaseOption()
         strips = []
         stripsCheckedAt = -.infinity
+        probing = false
     }
 
     private func start() {
-        guard timer == nil else { return }
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+        guard !isActive else { return }
+        isActive = true
+        generation &+= 1
+        let session = generation
+
+        eventTap = EventTap(
+            events: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp],
+            options: .listenOnly
+        ) { [weak self] type, event in
+            guard let self, self.isActive, self.generation == session else { return false }
+            if type != .tapDisabledByTimeout, type != .tapDisabledByUserInput {
+                self.handlePointerEvent(at: event.location)
+            }
+            return false
         }
+        if eventTap == nil {
+            let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp]
+            globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+                guard let self, self.isActive, self.generation == session,
+                      let location = CGEvent(source: nil)?.location else { return }
+                self.handlePointerEvent(at: location)
+            }
+            localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                guard let self, self.isActive, self.generation == session else { return event }
+                if let location = CGEvent(source: nil)?.location {
+                    self.handlePointerEvent(at: location)
+                }
+                return event
+            }
+        }
+
+        // Catch the desktop strip expanding during Mission Control entry.
+        for delay in [0.35, 0.90] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isActive, self.generation == session else { return }
+                self.refreshStrips(now: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+
+        let timer = Timer(timeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isActive, self.generation == session else { return }
+                self.refreshStrips(now: ProcessInfo.processInfo.systemUptime)
+                self.evaluatePointer()
+            }
+        }
+        timer.tolerance = 0.3
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        tick()
+
+        refreshStrips(now: ProcessInfo.processInfo.systemUptime)
+        evaluatePointer()
     }
 
-    private func tick() {
+    private func handlePointerEvent(at pointer: CGPoint) {
         let now = ProcessInfo.processInfo.systemUptime
-        // The strip grows as it expands, so its place is looked up again often.
-        if now - stripsCheckedAt > 0.3 { refreshStrips(now: now) }
-        guard let pointer = CGEvent(source: nil)?.location else { return }
-        let overStrip = strips.contains { $0.insetBy(dx: 0, dy: -4).contains(pointer) }
-        if overStrip {
-            // Not the start of a drag: Option could change what it does.
-            if NSEvent.pressedMouseButtons == 0 { pressOption() }
+        evaluatePointer(at: pointer)
+        if (strips.isEmpty || Self.isNearTopOfAnyScreen(pointer)), now - stripsCheckedAt > 0.35 {
+            refreshStrips(now: now)
+        }
+    }
+
+    private func evaluatePointer(at explicitPointer: CGPoint? = nil) {
+        guard let pointer = explicitPointer ?? CGEvent(source: nil)?.location else { return }
+        if Self.shouldPressOption(pointer: pointer, strips: strips, buttonsPressed: UInt(NSEvent.pressedMouseButtons)) {
+            pressOption()
         } else {
             releaseOption()
+        }
+    }
+
+    private static func isNearTopOfAnyScreen(_ pointer: CGPoint) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return false }
+        return displays.prefix(Int(count)).contains { id in
+            let bounds = CGDisplayBounds(id)
+            return pointer.x >= bounds.minX && pointer.x <= bounds.maxX
+                && pointer.y >= bounds.minY - 8 && pointer.y <= bounds.minY + 260
         }
     }
 
@@ -65,6 +148,7 @@ final class MissionControlDesktopCloseButtons {
         guard !probing else { return }
         probing = true
         stripsCheckedAt = now
+        let session = generation
         let pids = NSWorkspace.shared.runningApplications
             .filter { $0.bundleIdentifier == "com.apple.dock" || $0.bundleIdentifier == "com.apple.WindowManager" }
             .map(\.processIdentifier)
@@ -74,8 +158,9 @@ final class MissionControlDesktopCloseButtons {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.probing = false
-                    guard self.timer != nil else { return }
+                    guard self.isActive, self.generation == session else { return }
                     self.strips = found
+                    self.evaluatePointer()
                 }
             }
         }

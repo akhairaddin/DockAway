@@ -2,16 +2,6 @@ import AppKit
 import CryptoKit
 import SwiftUI
 
-/// One window as the window server reports it, in global display coordinates
-/// (origin at the top left of the main display).
-struct MenuBarBlackoutWindow: Equatable {
-    let bounds: CGRect
-    let layer: Int
-    let ownerPID: pid_t
-    let alpha: Double
-    var id: CGWindowID = 0
-}
-
 enum MenuBarBlackoutDockEdge {
     case bottom, left, right
 }
@@ -27,9 +17,21 @@ struct MenuBarBlackoutDisplay: Equatable {
     var menuBarHeight: CGFloat { max(0, usableFrame.minY - frame.minY) }
 }
 
+/// One filling window's cut-out opening inside the black frame, in view or
+/// screen coordinates (origin at the bottom left).
+struct MenuBarBlackoutOpening: Equatable {
+    let rect: CGRect
+    let radius: CGFloat
+}
+
 enum MenuBarBlackoutDecision {
     /// Windows within this of the usable area's edges still fill it.
     static let tolerance: CGFloat = 2
+
+    /// Maximum interior gap between adjacent tiled windows (such as odd-pixel
+    /// splits or hairline manual placement) that still counts as filling the
+    /// display together. Outer display edges still use `tolerance`.
+    static let seamTolerance: CGFloat = 4
 
     /// The wallpaper copy's black corners sit behind the window, so corners a
     /// little rounder than the window's fill the whole gap by its rounded
@@ -55,55 +57,203 @@ enum MenuBarBlackoutDecision {
                       width: max(0, window.width - 2 * sideFrame), height: max(0, top - window.minY))
     }
 
-    /// Displays whose usable area an ordinary window fills. A window reaching
-    /// into the menu bar is in native full screen, where macOS hides the menu
-    /// bar itself, so it doesn't count. On a display with a camera notch, a
-    /// full-screen window sits below the notch like a filling window does, so
-    /// the controller also steps aside on a full-screen desktop.
-    static func filledDisplays(_ displays: [MenuBarBlackoutDisplay], windows: [MenuBarBlackoutWindow],
-                               excluding ownPID: pid_t) -> Set<CGDirectDisplayID> {
-        Set(fillingWindows(displays, windows: windows, excluding: ownPID).keys)
+    /// Cut-out openings for one or more filling windows inside `frameArea`.
+    /// Single-window frames delegate to `frameOpening(window:menuBarBottom:)`;
+    /// multi-window tiled frames inset only outer edges and trim top edges
+    /// reaching the menu bar so interior seams stay flush.
+    static func frameOpenings(
+        windows: [(frame: CGRect, radius: CGFloat)],
+        frameArea: CGRect,
+        menuBarBottom: CGFloat
+    ) -> [MenuBarBlackoutOpening] {
+        guard !windows.isEmpty else { return [] }
+        if windows.count == 1 {
+            return [MenuBarBlackoutOpening(
+                rect: frameOpening(window: windows[0].frame, menuBarBottom: menuBarBottom),
+                radius: windows[0].radius
+            )]
+        }
+        let topEdge = min(frameArea.maxY, menuBarBottom)
+        return windows.map { window, radius in
+            let minX = window.minX <= frameArea.minX + tolerance ? max(window.minX, frameArea.minX) + sideFrame : window.minX
+            let maxX = window.maxX >= frameArea.maxX - tolerance ? min(window.maxX, frameArea.maxX) - sideFrame : window.maxX
+            let maxY = window.maxY >= topEdge - tolerance ? min(window.maxY, topEdge) - topCover : window.maxY
+            let minY = window.minY
+            let rect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+            return MenuBarBlackoutOpening(rect: rect, radius: radius)
+        }
     }
 
-    /// The frontmost window filling each display, from a front-to-back list.
+    /// Displays whose usable area one or more ordinary windows fill (including
+    /// side-by-side or gridded tiled windows). A window reaching into the menu
+    /// bar is in native full screen, where macOS hides the menu bar itself, so
+    /// it doesn't count. On a display with a camera notch, a full-screen window
+    /// sits below the notch like a filling window does, so the controller also
+    /// steps aside on a full-screen desktop.
+    static func filledDisplays(_ displays: [MenuBarBlackoutDisplay], windows: [MenuBarBlackoutWindow],
+                               excluding ownPID: pid_t) -> Set<CGDirectDisplayID> {
+        Set(fillingWindowGroups(displays, windows: windows, excluding: ownPID).keys)
+    }
+
+    /// The frontmost filling window on each display, from a front-to-back list.
     static func fillingWindows(_ displays: [MenuBarBlackoutDisplay], windows: [MenuBarBlackoutWindow],
                                excluding ownPID: pid_t) -> [CGDirectDisplayID: MenuBarBlackoutWindow] {
-        var filling: [CGDirectDisplayID: MenuBarBlackoutWindow] = [:]
+        fillingWindowGroups(displays, windows: windows, excluding: ownPID).compactMapValues(\.first)
+    }
+
+    /// The front-to-back group of ordinary windows filling each display's
+    /// usable area (a single window when one fills the screen, or the visible
+    /// tiled windows covering it together).
+    static func fillingWindowGroups(_ displays: [MenuBarBlackoutDisplay], windows: [MenuBarBlackoutWindow],
+                                    excluding ownPID: pid_t) -> [CGDirectDisplayID: [MenuBarBlackoutWindow]] {
+        var filling: [CGDirectDisplayID: [MenuBarBlackoutWindow]] = [:]
         for display in displays where display.menuBarHeight > 0 {
-            let usable = display.usableFrame
-            filling[display.id] = windows.first { window in
-                window.layer == 0 && window.alpha > 0 && window.ownerPID != ownPID
-                    && abs(window.bounds.minY - usable.minY) <= tolerance
-                    && window.bounds.minX <= usable.minX + tolerance
-                    && window.bounds.maxX >= usable.maxX - tolerance
-                    && window.bounds.maxY >= usable.maxY - tolerance
+            if let group = fillingGroup(for: display.usableFrame, windows: windows, excluding: ownPID) {
+                filling[display.id] = group
             }
         }
         return filling
     }
 
+    private static func fillingGroup(for usable: CGRect, windows: [MenuBarBlackoutWindow],
+                                     excluding ownPID: pid_t) -> [MenuBarBlackoutWindow]? {
+        guard usable.width > 0, usable.height > 0 else { return nil }
+        let ordinary = windows.filter { $0.layer == 0 && $0.alpha > 0 && $0.ownerPID != ownPID }
+        // Fast path: preserve exact single-window priority.
+        if let single = ordinary.first(where: { window in
+            abs(window.bounds.minY - usable.minY) <= tolerance
+                && window.bounds.minX <= usable.minX + tolerance
+                && window.bounds.maxX >= usable.maxX - tolerance
+                && window.bounds.maxY >= usable.maxY - tolerance
+        }) {
+            return [single]
+        }
+
+        let minTileWidth = min(100, usable.width * 0.15)
+        let minTileHeight = min(100, usable.height * 0.15)
+        let seamAllowance = min(tolerance, seamTolerance / 2)
+        var candidates: [(window: MenuBarBlackoutWindow, cov: CGRect)] = []
+        candidates.reserveCapacity(ordinary.count)
+        for window in ordinary {
+            guard window.bounds.minY >= usable.minY - tolerance else { continue }
+            let clipped = window.bounds.intersection(usable)
+            guard !clipped.isNull, clipped.width >= minTileWidth, clipped.height >= minTileHeight else { continue }
+            let minX = window.bounds.minX <= usable.minX + tolerance ? usable.minX : max(usable.minX, window.bounds.minX - seamAllowance)
+            let maxX = window.bounds.maxX >= usable.maxX - tolerance ? usable.maxX : min(usable.maxX, window.bounds.maxX + seamAllowance)
+            let minY = window.bounds.minY <= usable.minY + tolerance ? usable.minY : max(usable.minY, window.bounds.minY - seamAllowance)
+            let maxY = window.bounds.maxY >= usable.maxY - tolerance ? usable.maxY : min(usable.maxY, window.bounds.maxY + seamAllowance)
+            guard maxX > minX, maxY > minY else { continue }
+            candidates.append((window, CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)))
+        }
+        guard candidates.count >= 2 else { return nil }
+
+        // Quick reject by union bounds and total area.
+        var unionRect = candidates[0].cov
+        var totalArea: CGFloat = 0
+        for candidate in candidates {
+            unionRect = unionRect.union(candidate.cov)
+            totalArea += candidate.cov.width * candidate.cov.height
+        }
+        guard unionRect.minX <= usable.minX + 0.01,
+              unionRect.maxX >= usable.maxX - 0.01,
+              unionRect.minY <= usable.minY + 0.01,
+              unionRect.maxY >= usable.maxY - 0.01,
+              totalArea >= usable.width * usable.height - 1 else { return nil }
+
+        let eps: CGFloat = 1e-3
+        func dedupSorted(_ values: [CGFloat], min minVal: CGFloat, max maxVal: CGFloat) -> [CGFloat] {
+            let sorted = values.map { Swift.min(maxVal, Swift.max(minVal, $0)) }.sorted()
+            var result: [CGFloat] = []
+            for value in sorted {
+                if let last = result.last, value - last <= eps { continue }
+                result.append(value)
+            }
+            if let last = result.last, abs(last - maxVal) > eps {
+                result.append(maxVal)
+            } else if !result.isEmpty {
+                result[result.count - 1] = maxVal
+            }
+            return result
+        }
+
+        var rawXs: [CGFloat] = [usable.minX, usable.maxX]
+        var rawYs: [CGFloat] = [usable.minY, usable.maxY]
+        rawXs.reserveCapacity(candidates.count * 2 + 2)
+        rawYs.reserveCapacity(candidates.count * 2 + 2)
+        for candidate in candidates {
+            rawXs.append(candidate.cov.minX)
+            rawXs.append(candidate.cov.maxX)
+            rawYs.append(candidate.cov.minY)
+            rawYs.append(candidate.cov.maxY)
+        }
+        let xs = dedupSorted(rawXs, min: usable.minX, max: usable.maxX)
+        let ys = dedupSorted(rawYs, min: usable.minY, max: usable.maxY)
+        let cols = xs.count - 1
+        let rows = ys.count - 1
+        guard cols > 0, rows > 0 else { return nil }
+
+        var covered = Array(repeating: false, count: cols * rows)
+        var remaining = cols * rows
+        var selected: [(window: MenuBarBlackoutWindow, cov: CGRect)] = []
+        for candidate in candidates {
+            let cov = candidate.cov
+            var claimedAny = false
+            for iy in 0..<rows {
+                let midY = (ys[iy] + ys[iy + 1]) / 2
+                guard midY >= cov.minY && midY <= cov.maxY else { continue }
+                let rowOffset = iy * cols
+                for ix in 0..<cols {
+                    let index = rowOffset + ix
+                    if covered[index] { continue }
+                    let midX = (xs[ix] + xs[ix + 1]) / 2
+                    guard midX >= cov.minX && midX <= cov.maxX else { continue }
+                    covered[index] = true
+                    remaining -= 1
+                    claimedAny = true
+                }
+            }
+            if claimedAny { selected.append(candidate) }
+            if remaining == 0 { break }
+        }
+        guard remaining == 0 else { return nil }
+
+        // Drop any window completely contained inside a single other selected
+        // window (such as a small floating panel inside one tile), while
+        // keeping front windows that straddle a seam between two tiles.
+        let pruned = selected.enumerated().compactMap { index, item -> MenuBarBlackoutWindow? in
+            let inner = item.cov
+            let containedInSingleOther = selected.enumerated().contains { otherIndex, other in
+                otherIndex != index
+                    && other.cov.minX <= inner.minX + eps
+                    && other.cov.maxX >= inner.maxX - eps
+                    && other.cov.minY <= inner.minY + eps
+                    && other.cov.maxY >= inner.maxY - eps
+            }
+            return containedInSingleOther ? nil : item.window
+        }
+        return pruned.isEmpty ? selected.map(\.window) : pruned
+    }
+
     /// Displays a window covers completely, menu bar and all, in front of any
-    /// window filling the space below the menu bar, such as a video player's
-    /// full screen that stays on the desktop. The black steps aside there
-    /// rather than frame the window behind it.
+    /// window or tiled group filling the space below the menu bar, such as a
+    /// video player's full screen that stays on the desktop. The black steps
+    /// aside there rather than frame the window behind it.
     static func coveredDisplays(_ displays: [MenuBarBlackoutDisplay], windows: [MenuBarBlackoutWindow],
                                 excluding ownPID: pid_t) -> Set<CGDirectDisplayID> {
         var covered = Set<CGDirectDisplayID>()
         for display in displays {
-            let usable = display.usableFrame
+            var frontCandidates: [MenuBarBlackoutWindow] = []
             for window in windows where window.layer == 0 && window.alpha > 0 && window.ownerPID != ownPID
                 && window.bounds.intersects(display.frame) {
                 let bounds = window.bounds
                 if bounds.minX <= display.frame.minX + tolerance && bounds.minY <= display.frame.minY + tolerance
                     && bounds.maxX >= display.frame.maxX - tolerance && bounds.maxY >= display.frame.maxY - tolerance {
-                    covered.insert(display.id)
+                    if fillingGroup(for: display.usableFrame, windows: frontCandidates, excluding: ownPID) == nil {
+                        covered.insert(display.id)
+                    }
                     break
                 }
-                // A filling window in front of anything covering decides it.
-                if abs(bounds.minY - usable.minY) <= tolerance && bounds.minX <= usable.minX + tolerance
-                    && bounds.maxX >= usable.maxX - tolerance && bounds.maxY >= usable.maxY - tolerance {
-                    break
-                }
+                frontCandidates.append(window)
             }
         }
         return covered
@@ -322,9 +472,11 @@ struct MenuBarBlackoutBlockedWallpaper: Equatable {
 final class MenuBarBlackoutController {
     static let preferenceKey = "blackMenuBarWhenScreenFilled"
     private static let swapsKey = "menuBarBlackoutWallpaperSwaps"
-    private static let pollInterval: TimeInterval = 0.15
-    /// How often a filled display checks whether something else changed its wallpaper.
-    private static let wallpaperCheckInterval: TimeInterval = 2
+    private static let fastPollReason = "menuBarBlackout-transition"
+    /// Safety backstop for detecting external wallpaper changes on a filled
+    /// display. Normal changes trigger on fill transitions, Space changes,
+    /// display changes, and wake instead of polling wallpaper XPC every 2 s.
+    private static let wallpaperCheckInterval: TimeInterval = 60
     private static let maximumSwapRecords = 16
 
     /// A wallpaper DockAway replaced with a banded copy, so it can be put back.
@@ -368,6 +520,20 @@ final class MenuBarBlackoutController {
                                                   next: (id: UInt64, isFullscreen: Bool)?) = { _ in (nil, nil) }
     /// The ordinary windows on a desktop, including one that isn't showing.
     var windowIDsOnDesktop: (UInt64) -> [CGWindowID]? = { _ in nil }
+    /// All windows (including those on non-visible desktops) for swipe lookahead
+    /// and unvisited-space emptiness checks.
+    var allWindowsProvider: () -> [MenuBarBlackoutWindow] = {
+        let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return WindowSnapshotHub.parseWindows(from: list)
+    }
+    /// Optional test overrides so controller tests never touch real displays or wallpapers.
+    var displaysProvider: (() -> [MenuBarBlackoutDisplay])?
+    var onScreenWindowsProvider: (() -> [MenuBarBlackoutWindow])?
+    var overlayGeometryProvider: ((CGDirectDisplayID) -> (frame: NSRect, visibleFrame: NSRect, notch: CGRect?)?)?
+    var wallpaperRestoreHandler: ((CGDirectDisplayID) -> Bool)?
+    var wallpaperPrepareHandler: ((CGDirectDisplayID) -> Void)?
+    var bandApplyHandler: ((CGDirectDisplayID) -> Bool?)?
     /// A window fills the screen, but the menu bar can't turn black because
     /// macOS won't let DockAway read the wallpaper. Called at each check
     /// while that lasts.
@@ -378,8 +544,8 @@ final class MenuBarBlackoutController {
     var wallpaperPermissionNeeded: (MenuBarBlackoutBlockedWallpaper) -> Void = { _ in }
 
     private(set) var isEnabled = false
-    private var timer: Timer?
-    private var windowPollInFlight = false
+    private let windowSnapshotHub: WindowSnapshotHub
+    private var snapshotToken: WindowSnapshotHub.SubscriptionToken?
     private var observers: [NSObjectProtocol] = []
     private var overlays: [CGDirectDisplayID: MenuBarBlackoutOverlay] = [:]
     /// Displays whose black is waiting for their put-back wallpaper to show.
@@ -388,6 +554,9 @@ final class MenuBarBlackoutController {
     /// swapping to the banded wallpaper, so the copy's full-width black band
     /// never appears mid-sweep and cuts the slide-out short.
     private var pendingBandSwaps: [CGDirectDisplayID: DispatchWorkItem] = [:]
+    /// One-shot backstop checks after creating and switching to an empty desktop,
+    /// in case macOS settles the new desktop's wallpaper slightly after arrival.
+    private var postCreationWallpaperRechecks: [CGDirectDisplayID: DispatchWorkItem] = [:]
     /// Whether each desktop had a filling window when it was last showing, so
     /// swiping between filled desktops keeps the black instead of dropping it
     /// while the window list is mid-transition.
@@ -401,6 +570,10 @@ final class MenuBarBlackoutController {
     /// macOS just reported a new desktop: its window list is settled, so the
     /// next check acts on it straight away.
     private var desktopJustChanged = false
+    /// Preserves a wallpaper check requested while suspended, switching, or sliding.
+    private var pendingWallpaperCheck = false
+    /// True once suspension has been observed, so exiting suspension re-checks wallpapers.
+    private var wasSuspended = false
     /// The desktop each display showed as the swipe started. macOS keeps
     /// reporting it as current until the swipe's animation ends, so it's no
     /// sign of where the swipe is landing.
@@ -411,6 +584,7 @@ final class MenuBarBlackoutController {
     /// locked, asleep, or switched to another user, the original wallpaper is
     /// back and there's no black.
     private var isAway = false
+    private var externallyAway = false
     private var screenLockedNotified = false
     private var displaysAsleep = false
     /// Since when windows from another desktop have been showing, which means
@@ -476,7 +650,8 @@ final class MenuBarBlackoutController {
     private var swaps: [String: Swap] = [:]
     private let workspace = NSWorkspace.shared
 
-    init() {
+    init(windowSnapshotHub: WindowSnapshotHub = .shared) {
+        self.windowSnapshotHub = windowSnapshotHub
         if let data = UserDefaults.standard.data(forKey: Self.swapsKey),
            let saved = try? JSONDecoder().decode([String: Swap].self, from: data) {
             swaps = saved
@@ -497,6 +672,21 @@ final class MenuBarBlackoutController {
         if enabled { start() } else { stop(animated: true) }
     }
 
+    func setSystemAway(_ away: Bool) {
+        guard externallyAway != away else { return }
+        externallyAway = away
+        if away {
+            stepAway()
+        } else {
+            refreshSessionState(force: true)
+            if isEnabled && !shouldBeAway {
+                subscribeToWindowSnapshots()
+                evaluate(checkWallpapers: true)
+                windowSnapshotHub.noteActivity(burstDuration: 1.0)
+            }
+        }
+    }
+
     private func cancelPendingBandSwap(on display: CGDirectDisplayID) {
         pendingBandSwaps.removeValue(forKey: display)?.cancel()
     }
@@ -515,13 +705,88 @@ final class MenuBarBlackoutController {
         pendingHideChecks.removeAll()
     }
 
+    private func cancelPostCreationWallpaperRecheck(on display: CGDirectDisplayID) {
+        postCreationWallpaperRechecks.removeValue(forKey: display)?.cancel()
+    }
+
+    private func cancelAllPostCreationWallpaperRechecks() {
+        postCreationWallpaperRechecks.values.forEach { $0.cancel() }
+        postCreationWallpaperRechecks.removeAll()
+    }
+
+    var activeOverlayCountForTesting: Int { overlays.count }
+    func isOverlayShownForTesting(on display: CGDirectDisplayID) -> Bool {
+        overlays[display]?.isShown == true
+    }
+    var rememberedSpaceFilledForTesting: [UInt64: Bool] { spaceFilled }
+    var hasPendingWallpaperCheckForTesting: Bool { pendingWallpaperCheck }
+    func evaluateForTesting(checkWallpapers: Bool, windows: [MenuBarBlackoutWindow]) {
+        evaluate(checkWallpapers: checkWallpapers, polledWindows: windows)
+    }
+    func simulateActiveSpaceDidChangeForTesting() {
+        handleActiveSpaceDidChange()
+    }
+
+    /// Immediately reconciles blackout overlay visibility when Mission Control
+    /// or DockAway's desktop-creation automation toggles suspension.
+    func refreshSuspensionState() {
+        guard isEnabled, !shouldBeAway else { return }
+        if isSuspended() {
+            wasSuspended = true
+            for display in activeDisplays() {
+                hideOverlay(on: display.id, animated: false, reason: "Mission Control")
+            }
+            windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: false)
+        } else if wasSuspended {
+            windowSnapshotHub.noteActivity(burstDuration: 1.0, immediate: true)
+        }
+    }
+
+    /// Records a newly created empty desktop so switching into it drops any
+    /// lingering overlay immediately and verifies wallpaper restoration once settled.
+    func noteEmptyDesktopCreated(
+        _ spaceID: UInt64,
+        on displayID: CGDirectDisplayID,
+        switchingToCreated: Bool,
+        recheckDelay: TimeInterval = 0.6
+    ) {
+        if spaceID != 0 {
+            spaceFilled[spaceID] = false
+        }
+        guard switchingToCreated else { return }
+        pendingWallpaperCheck = true
+        cancelPendingBandSwap(on: displayID)
+        hideOverlay(on: displayID, animated: false, reason: "switching to newly created desktop")
+        cancelPostCreationWallpaperRecheck(on: displayID)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.postCreationWallpaperRechecks.removeValue(forKey: displayID)
+                guard self.isEnabled, !self.isAway, !self.shouldBeAway else { return }
+                if self.isSuspended() || self.desktopGestureActive || self.isSwitchingDesktops()
+                    || ProcessInfo.processInfo.systemUptime < self.desktopSwitchSettlesAt {
+                    self.pendingWallpaperCheck = true
+                    return
+                }
+                guard spaceID == 0 || self.currentSpaceID(displayID) == spaceID,
+                      self.filledSince[displayID] == nil else { return }
+                _ = self.performRestoreWallpaper(on: displayID)
+            }
+        }
+        postCreationWallpaperRechecks[displayID] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, recheckDelay), execute: work)
+        if isEnabled && !shouldBeAway && !isSuspended() && !isSwitchingDesktops() {
+            windowSnapshotHub.noteActivity(burstDuration: 1.0, immediate: true)
+        }
+    }
+
     private func schedulePendingHideCheck(on display: CGDirectDisplayID, after delay: TimeInterval) {
         guard pendingHideChecks[display] == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingHideChecks.removeValue(forKey: display)
-                self.pollInBackground()
+                self.windowSnapshotHub.requestRefresh()
             }
         }
         pendingHideChecks[display] = work
@@ -532,11 +797,13 @@ final class MenuBarBlackoutController {
     /// Quitting stops at once; turning the option off fades out.
     func stop(animated: Bool = false) {
         isEnabled = false
-        timer?.invalidate()
-        timer = nil
-        windowPollInFlight = false
+        unsubscribeFromWindowSnapshots()
+        windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: false)
         cancelAllPendingBandSwaps()
         cancelAllPendingHideChecks()
+        cancelAllPostCreationWallpaperRechecks()
+        pendingWallpaperCheck = false
+        wasSuspended = false
         filledSince.removeAll()
         unfilledHideAt.removeAll()
         lastWallpaperCheck.removeAll()
@@ -544,10 +811,17 @@ final class MenuBarBlackoutController {
         textWillBeWhite.removeAll()
         rememberedFilled.removeAll()
         desktopSwitchSettlesAt = 0
-        for screen in NSScreen.screens {
-            let restored = restoreWallpaper(on: screen)
-            if let display = screen.displayID {
-                hideOverlay(on: display, animated: animated, awaitingWallpaper: restored, reason: "turned off or quitting")
+        if wallpaperRestoreHandler != nil {
+            for display in activeDisplays() {
+                let restored = performRestoreWallpaper(on: display.id)
+                hideOverlay(on: display.id, animated: animated, awaitingWallpaper: restored, reason: "turned off or quitting")
+            }
+        } else {
+            for screen in NSScreen.screens {
+                let restored = restoreWallpaper(on: screen)
+                if let display = screen.displayID {
+                    hideOverlay(on: display, animated: animated, awaitingWallpaper: restored, reason: "turned off or quitting")
+                }
             }
         }
         for display in Array(overlays.keys) where !animated {
@@ -558,89 +832,80 @@ final class MenuBarBlackoutController {
         if !swaps.isEmpty { observeSpacesForLeftovers() }
     }
 
+    private func handleActiveSpaceDidChange() {
+        // Each desktop has its own wallpaper; finding a different one
+        // after switching isn't another app changing it back.
+        cancelAllPendingBandSwaps()
+        cancelAllPendingHideChecks()
+        unfilledHideAt.removeAll()
+        swappedWhileFilled.removeAll()
+        wallpaperReverts.removeAll()
+        rememberedFilled.removeAll()
+        swipeStartDesktops.removeAll()
+        wallpaperRedos.removeAll()
+        blackTextSince.removeAll()
+        desktopSwitchSettlesAt = 0
+        desktopJustChanged = true
+        dockAwayDebugLog("Menu bar blackout: desktop changed")
+        evaluate(checkWallpapers: true)
+        windowSnapshotHub.noteActivity(burstDuration: 1.2)
+    }
+
     private func start() {
         removeObservers()
         let workspaceCenter = workspace.notificationCenter
         observers.append(workspaceCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
                                                      object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                // Each desktop has its own wallpaper; finding a different one
-                // after switching isn't another app changing it back.
-                self.cancelAllPendingBandSwaps()
-                self.cancelAllPendingHideChecks()
-                self.unfilledHideAt.removeAll()
-                self.swappedWhileFilled.removeAll()
-                self.wallpaperReverts.removeAll()
-                self.rememberedFilled.removeAll()
-                self.swipeStartDesktops.removeAll()
-                self.wallpaperRedos.removeAll()
-                self.blackTextSince.removeAll()
-                self.desktopSwitchSettlesAt = 0
-                self.desktopJustChanged = true
-                dockAwayDebugLog("Menu bar blackout: desktop changed")
-                self.evaluate(checkWallpapers: true)
+                self?.handleActiveSpaceDidChange()
             }
         })
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification] {
+        observers.append(workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification,
+                                                     object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.evaluate(checkWallpapers: true)
+                self.windowSnapshotHub.noteActivity(burstDuration: 1.2)
+            }
+        })
+        for name in [NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.didHideApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
             observers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.evaluate(checkWallpapers: true) }
-            })
-        }
-        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            observers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.evaluate(checkWallpapers: false) }
+                MainActor.assumeIsolated {
+                    self?.windowSnapshotHub.noteActivity(burstDuration: 0.8, immediate: true)
+                }
             })
         }
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.evaluate(checkWallpapers: true) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.evaluate(checkWallpapers: true)
+                self.windowSnapshotHub.noteActivity(burstDuration: 1.2)
+            }
         })
         observeLockAndSleep()
-        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                // Notifications still bring changes at once while scrolling.
-                guard !ScrollActivity.isScrolling else { return }
-                self?.pollInBackground()
-            }
+        if !shouldBeAway {
+            subscribeToWindowSnapshots()
         }
-        timer.tolerance = 0.03
-        RunLoop.main.add(timer, forMode: .default)
-        self.timer = timer
         evaluate(checkWallpapers: true)
+        windowSnapshotHub.noteActivity(burstDuration: 1.0)
     }
 
-    /// Asks the window server for the window list off the main thread during
-    /// periodic polling, with at most one request in flight at a time, so a
-    /// busy WindowServer (such as while scrolling on slower or virtualized
-    /// graphics) never blocks the main run loop.
-    private func pollInBackground() {
-        guard isEnabled, !windowPollInFlight, !ScrollActivity.isScrolling else { return }
-        if shouldBeAway {
-            if !isAway { stepAway() }
-            return
+    private func subscribeToWindowSnapshots() {
+        guard snapshotToken == nil else { return }
+        snapshotToken = windowSnapshotHub.subscribe { [weak self] windows in
+            guard let self, self.isEnabled else { return }
+            self.evaluate(checkWallpapers: false, polledWindows: windows)
         }
-        if isSuspended() || desktopGestureActive || isSwitchingDesktops()
-            || ProcessInfo.processInfo.systemUptime < desktopSwitchSettlesAt {
-            evaluate(checkWallpapers: false)
-            return
-        }
-        windowPollInFlight = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let rawWindows = CGWindowListCopyWindowInfo(
-                [.optionOnScreenOnly, .excludeDesktopElements],
-                kCGNullWindowID
-            ) as? [[String: Any]] ?? []
-            let windows = Self.windows(from: rawWindows)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.windowPollInFlight = false
-                    guard self.isEnabled, !ScrollActivity.isScrolling else { return }
-                    self.evaluate(checkWallpapers: false, polledWindows: windows)
-                }
-            }
+    }
+
+    private func unsubscribeFromWindowSnapshots() {
+        if let token = snapshotToken {
+            windowSnapshotHub.unsubscribe(token)
+            snapshotToken = nil
         }
     }
 
@@ -699,26 +964,19 @@ final class MenuBarBlackoutController {
 
     /// Whether the screen is locked, asleep, or switched to another user.
     private var shouldBeAway: Bool {
-        if screenLockedNotified || displaysAsleep { return true }
-        refreshSessionState()
-        return sessionAway
+        externallyAway || screenLockedNotified || displaysAsleep || sessionAway
     }
 
-    /// The lock and session state as the window server last reported it.
-    /// The notifications above usually say first; this covers one missed.
+    /// The lock and session state as the window server last reported it,
+    /// refreshed only on lock/sleep/wake/session notifications rather than polled.
     private var sessionAway = false
     private var sessionCheckInFlight = false
-    private var lastSessionCheck: TimeInterval = -.infinity
 
-    /// Asks the window server in the background, at most every 2 seconds.
-    /// Asked on the main thread at every check, it stalled DockAway whenever
-    /// the window server was busy, such as while scrolling in a virtual
-    /// machine, until input piled up and DockAway stopped responding.
-    private func refreshSessionState(now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                                     force: Bool = false) {
-        guard !sessionCheckInFlight, force || now - lastSessionCheck >= 2 else { return }
+    /// Asks the window server in the background when a lock/sleep/session
+    /// notification arrives so a busy WindowServer never stalls the main run loop.
+    private func refreshSessionState(force: Bool = false) {
+        guard force, !sessionCheckInFlight else { return }
         sessionCheckInFlight = true
-        lastSessionCheck = now
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let session = CGSessionCopyCurrentDictionary() as? [String: Any]
             let away = session?["CGSSessionScreenIsLocked"] as? Bool == true
@@ -739,10 +997,19 @@ final class MenuBarBlackoutController {
     /// before the lock screen shows them.
     private func stepAway() {
         isAway = true
+        unsubscribeFromWindowSnapshots()
+        windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: false)
         dockAwayDebugLog("Menu bar blackout: the screen locked or slept")
         cancelAllPendingBandSwaps()
         cancelAllPendingHideChecks()
-        for screen in NSScreen.screens { restoreWallpaper(on: screen) }
+        cancelAllPostCreationWallpaperRechecks()
+        pendingWallpaperCheck = false
+        wasSuspended = false
+        if wallpaperRestoreHandler != nil {
+            for display in activeDisplays() { _ = performRestoreWallpaper(on: display.id) }
+        } else {
+            for screen in NSScreen.screens { restoreWallpaper(on: screen) }
+        }
         for display in Array(overlays.keys) {
             hideOverlay(on: display, animated: false, reason: "the screen locked or slept")
         }
@@ -771,9 +1038,16 @@ final class MenuBarBlackoutController {
             cancelAllPendingBandSwaps()
             for overlay in overlays.values { overlay.finishSweep() }
             lookAheadForSwipe()
+            if isEnabled {
+                windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: true)
+            }
         } else {
             // Wait for macOS to report where the swipe landed.
             desktopSwitchSettlesAt = ProcessInfo.processInfo.systemUptime + Self.swipeLandingTimeout
+            if isEnabled {
+                windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: true)
+                windowSnapshotHub.noteActivity(burstDuration: Self.swipeLandingTimeout + 0.2)
+            }
         }
     }
 
@@ -790,10 +1064,8 @@ final class MenuBarBlackoutController {
               let displayInfo = currentDisplays().first(where: { $0.id == display }) else { return }
         let neighbors = adjacentDesktops(display)
         guard neighbors.previous != nil || neighbors.next != nil else { return }
-        let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
         var windowsByID: [CGWindowID: MenuBarBlackoutWindow] = [:]
-        for window in Self.windows(from: list) { windowsByID[window.id] = window }
+        for window in allWindowsProvider() { windowsByID[window.id] = window }
         // The Dock may be hidden here and showing there, or the other way
         // round, and macOS fits tiled windows beside a showing Dock.
         let otherDesktop = MenuBarBlackoutDecision.allowingForDock(displayInfo, on: Self.dockEdge(),
@@ -855,6 +1127,35 @@ final class MenuBarBlackoutController {
         }
     }
 
+    private func activeDisplays() -> [MenuBarBlackoutDisplay] {
+        displaysProvider?() ?? currentDisplays()
+    }
+
+    private func performRestoreWallpaper(on displayID: CGDirectDisplayID) -> Bool {
+        if let wallpaperRestoreHandler {
+            return wallpaperRestoreHandler(displayID)
+        }
+        guard let screen = NSScreen.screen(withDisplayID: displayID) else { return false }
+        return restoreWallpaper(on: screen)
+    }
+
+    private func spaceHasFillingWindowOnAllList(_ space: UInt64, on display: MenuBarBlackoutDisplay) -> Bool? {
+        guard let ids = windowIDsOnDesktop(space) else { return nil }
+        if ids.isEmpty { return false }
+        let idSet = Set(ids)
+        let windows = allWindowsProvider().filter { idSet.contains($0.id) }
+        let otherDesktop = MenuBarBlackoutDecision.allowingForDock(
+            display,
+            on: Self.dockEdge(),
+            size: Self.dockAllowance()
+        )
+        return MenuBarBlackoutDecision.fillingWindows(
+            [otherDesktop],
+            windows: windows,
+            excluding: getpid()
+        )[display.id] != nil
+    }
+
     private func evaluate(
         checkWallpapers requestedWallpaperCheck: Bool,
         polledWindows: [MenuBarBlackoutWindow]? = nil
@@ -864,25 +1165,32 @@ final class MenuBarBlackoutController {
             if !isAway { stepAway() }
             return
         }
-        // Back from the lock screen, the wallpapers need their bands again.
-        let checkWallpapers = requestedWallpaperCheck || isAway
+        // Latch wallpaper checks requested while suspended, switching, or sliding
+        // so they still run once the destination desktop settles.
+        if requestedWallpaperCheck || isAway {
+            pendingWallpaperCheck = true
+        }
         isAway = false
+        subscribeToWindowSnapshots()
         let now = ProcessInfo.processInfo.systemUptime
-        let displays = currentDisplays()
+        let displays = activeDisplays()
         // Mission Control shows the desktops without the menu bar; the black
-        // steps aside and the wallpapers stay as they are until it closes.
+        // steps aside immediately so it never lingers over Mission Control or
+        // a newly created empty desktop.
         if isSuspended() {
-            for display in displays { hideOverlay(on: display.id, animated: true, reason: "Mission Control") }
+            wasSuspended = true
+            for display in displays { hideOverlay(on: display.id, animated: false, reason: "Mission Control") }
+            windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: false)
             return
         }
         if desktopGestureActive || isSwitchingDesktops() || now < desktopSwitchSettlesAt {
+            windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: true)
             followDesktopSwitch(on: displays)
             return
         }
         let settledDesktop = desktopJustChanged
-        desktopJustChanged = false
         let windows = polledWindows ?? currentWindows()
-        let filling = MenuBarBlackoutDecision.fillingWindows(displays, windows: windows, excluding: getpid())
+        let filling = MenuBarBlackoutDecision.fillingWindowGroups(displays, windows: windows, excluding: getpid())
         // A full-screen window, on its own desktop or covering the display in
         // place, such as a video, hides the menu bar itself. The black and its
         // frame step aside rather than draw over it, and the wallpaper stays
@@ -900,31 +1208,57 @@ final class MenuBarBlackoutController {
         if !changing || settledDesktop {
             slidingSince = nil
         } else if desktopIsSliding(displays, windows: windows, now: now) {
+            windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: true)
             return
         }
-        let fillingIDs = Set(filling.values.map(\.id))
+        let checkWallpapers = pendingWallpaperCheck || wasSuspended
+        pendingWallpaperCheck = false
+        wasSuspended = false
+        desktopJustChanged = false
+        let fillingIDs = Set(filling.values.flatMap { $0.map(\.id) })
         cornerRadii = cornerRadii.filter { fillingIDs.contains($0.key) }
 
         for display in displays {
-            guard let screen = NSScreen.screen(withDisplayID: display.id) else { continue }
+            let screen = NSScreen.screen(withDisplayID: display.id)
+            let geometry: (frame: NSRect, visibleFrame: NSRect, notch: CGRect?)
+            if let override = overlayGeometryProvider?(display.id) {
+                geometry = override
+            } else if let screen {
+                geometry = (frame: screen.frame, visibleFrame: screen.visibleFrame, notch: Self.notch(of: screen))
+            } else {
+                continue
+            }
             if fullScreen.contains(display.id) {
                 hideOverlay(on: display.id, animated: true, quickly: true, reason: "a full-screen window covers the screen")
                 continue
             }
-            if checkWallpapers, let inputs = wallpaperInputs(for: screen), !isBandedCopy(inputs.url) {
-                // Ready before a window fills this desktop, so the swap is instant.
-                prepareWallpaper(inputs)
-                // Until it's answered, in case it couldn't show last time.
-                if case .awaitingPermission? = preparedWallpapers[inputs.key] {
-                    wallpaperPermissionNeeded(blockedWallpaper(at: inputs.url, awaitingPermission: true))
+            if checkWallpapers {
+                if let wallpaperPrepareHandler {
+                    wallpaperPrepareHandler(display.id)
+                } else if let screen, let inputs = wallpaperInputs(for: screen), !isBandedCopy(inputs.url) {
+                    // Ready before a window fills this desktop, so the swap is instant.
+                    prepareWallpaper(inputs)
+                    // Until it's answered, in case it couldn't show last time.
+                    if case .awaitingPermission? = preparedWallpapers[inputs.key] {
+                        wallpaperPermissionNeeded(blockedWallpaper(at: inputs.url, awaitingPermission: true))
+                    }
                 }
             }
-            var filled = filling[display.id] != nil
+            let actuallyFilled = filling[display.id] != nil
+            var filled = actuallyFilled
+            var holdingThroughGrace = false
             // Just arrived on a desktop, its window can be missing from the
-            // list for a moment, so unless the desktop was empty last time,
-            // the black waits for it like any other gap rather than closing
-            // and opening again.
-            let arrivedEmpty = currentSpaceID(display.id).flatMap { spaceFilled[$0] } == false
+            // list for a moment, so unless the desktop was empty last time (or
+            // is confirmed empty by the all-windows list), the black waits for
+            // it like any other gap rather than closing and opening again.
+            let space = currentSpaceID(display.id)
+            var arrivedEmpty = space.flatMap { spaceFilled[$0] } == false
+            if !filled && settledDesktop && !arrivedEmpty && overlays[display.id]?.isShown == true,
+               let space, spaceFilled[space] == nil,
+               let spaceHasFilling = spaceHasFillingWindowOnAllList(space, on: display) {
+                spaceFilled[space] = spaceHasFilling
+                arrivedEmpty = !spaceHasFilling
+            }
             if filled {
                 unfilledHideAt[display.id] = nil
                 cancelPendingHideCheck(on: display.id)
@@ -935,36 +1269,53 @@ final class MenuBarBlackoutController {
                 // Keep the black through a brief gap, such as mid-transition.
                 if now < hideAt {
                     filled = true
+                    holdingThroughGrace = true
                     schedulePendingHideCheck(on: display.id, after: hideAt - now)
                 }
             }
-            if rememberedFilled[display.id] != filled {
-                rememberedFilled[display.id] = filled
-                if let space = currentSpaceID(display.id) { spaceFilled[space] = filled }
+            if !holdingThroughGrace && rememberedFilled[display.id] != actuallyFilled {
+                rememberedFilled[display.id] = actuallyFilled
+                if let space { spaceFilled[space] = actuallyFilled }
             }
             if !filled {
                 unfilledHideAt[display.id] = nil
                 cancelPendingHideCheck(on: display.id)
             }
-            if filling[display.id] == nil, filled { continue }
-            if let window = filling[display.id] {
+            if !actuallyFilled, filled { continue }
+            if let windows = filling[display.id] {
+                cancelPostCreationWallpaperRecheck(on: display.id)
                 filledSince[display.id] = filledSince[display.id] ?? now
                 // The banded wallpaper swaps once the opening sweep reaches the
                 // screen edges so the copy's full-width black band never
                 // cuts the slide-out short.
-                let checkedRecently = now - (lastWallpaperCheck[display.id] ?? 0) < Self.wallpaperCheckInterval
+                let checkedRecently: Bool
+                if let last = lastWallpaperCheck[display.id] {
+                    checkedRecently = now - last < Self.wallpaperCheckInterval
+                } else {
+                    checkedRecently = false
+                }
                 if checkWallpapers || !checkedRecently {
                     lastWallpaperCheck[display.id] = now
                     // Without a wallpaper DockAway can band, the black needs
                     // the text white already. While its color can't be told,
                     // such as with DockAway's menu open, the black stays as it is.
-                    if let white = applyBand(on: screen, display: display.id, now: now) {
+                    let white: Bool?
+                    if let bandApplyHandler {
+                        white = bandApplyHandler(display.id)
+                    } else if let screen {
+                        white = applyBand(on: screen, display: display.id, now: now)
+                    } else {
+                        white = nil
+                    }
+                    if let white {
                         textWillBeWhite[display.id] = white
                     }
                 }
                 if textWillBeWhite[display.id] == true {
-                    showOverlay(on: screen, display: display, around: window)
-                    checkTextTurnedWhite(on: screen, display: display.id, now: now)
+                    showOverlay(geometry: geometry, display: display, around: windows)
+                    if let screen {
+                        checkTextTurnedWhite(on: screen, display: display.id, now: now)
+                    }
                 } else {
                     hideOverlay(on: display.id, animated: true, reason: "the menu bar text wouldn't be white")
                 }
@@ -975,7 +1326,7 @@ final class MenuBarBlackoutController {
                 textWillBeWhite[display.id] = nil
                 blackTextSince[display.id] = nil
                 swappedWhileFilled.remove(display.id)
-                let restored = (wasFilled || checkWallpapers) && restoreWallpaper(on: screen)
+                let restored = (wasFilled || checkWallpapers) && performRestoreWallpaper(on: display.id)
                 if settledDesktop {
                     // Arriving on this desktop, macOS gives its menu bar the
                     // wallpaper's text color right away, so the black goes now
@@ -990,6 +1341,14 @@ final class MenuBarBlackoutController {
         for display in overlays.keys where !current.contains(display) {
             hideOverlay(on: display, animated: false, reason: "display disconnected")
         }
+        let needsFastPolling = slidingSince != nil
+            || now < desktopSwitchSettlesAt
+            || !unfilledHideAt.isEmpty
+            || !blackTextSince.isEmpty
+            || !pendingBandSwaps.isEmpty
+            || desktopGestureActive
+            || isSwitchingDesktops()
+        windowSnapshotHub.setFastPolling(reason: Self.fastPollReason, active: needsFastPolling)
     }
 
     /// Whether a desktop is sliding in or out. macOS lines up the menu bars
@@ -1064,20 +1423,7 @@ final class MenuBarBlackoutController {
     }
 
     private func currentWindows() -> [MenuBarBlackoutWindow] {
-        Self.windows(from: CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                      kCGNullWindowID) as? [[String: Any]] ?? [])
-    }
-
-    nonisolated private static func windows(from list: [[String: Any]]) -> [MenuBarBlackoutWindow] {
-        list.compactMap { info in
-            guard let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsInfo) else { return nil }
-            return MenuBarBlackoutWindow(bounds: bounds,
-                                         layer: info[kCGWindowLayer as String] as? Int ?? 0,
-                                         ownerPID: info[kCGWindowOwnerPID as String] as? pid_t ?? 0,
-                                         alpha: info[kCGWindowAlpha as String] as? Double ?? 1,
-                                         id: info[kCGWindowNumber as String] as? CGWindowID ?? 0)
-        }
+        onScreenWindowsProvider?() ?? WindowSnapshotHub.fetchOnScreenWindows()
     }
 
     // MARK: - Overlay
@@ -1090,24 +1436,57 @@ final class MenuBarBlackoutController {
         return CGRect(x: left.maxX, y: left.minY, width: right.minX - left.maxX, height: left.height)
     }
 
-    /// Blacks out the menu bar and a thin frame down the window's sides, with
-    /// the window showing through an opening rounded like its corners.
-    private func showOverlay(on screen: NSScreen, display: MenuBarBlackoutDisplay, around window: MenuBarBlackoutWindow) {
-        // The window in screen coordinates (origin at the bottom left).
-        let windowFrame = CGRect(x: screen.frame.minX + window.bounds.minX - display.frame.minX,
-                                 y: screen.frame.maxY - (window.bounds.maxY - display.frame.minY),
-                                 width: window.bounds.width, height: window.bounds.height)
-        let menuBarBottom = screen.visibleFrame.maxY + MenuBarBlackoutDecision.tolerance
-        let top = min(windowFrame.maxY, menuBarBottom)
-        let menuBar = NSRect(x: screen.frame.minX, y: top, width: screen.frame.width, height: screen.frame.maxY - top)
-        let overlay = overlays[display.id] ?? MenuBarBlackoutOverlay { [weak self] in self?.restoreToEveryDesktop($0) }
-        overlays[display.id] = overlay
-        overlay.update(screen: screen.frame, menuBar: menuBar,
-                       window: windowFrame.intersection(screen.frame),
-                       opening: MenuBarBlackoutDecision.frameOpening(window: windowFrame, menuBarBottom: menuBarBottom),
-                       radius: cornerRadius(of: window.id), notch: Self.notch(of: screen))
+    /// Blacks out the menu bar and a thin frame around the filling window(s),
+    /// with each window showing through an opening rounded like its corners.
+    private func showOverlay(
+        geometry: (frame: NSRect, visibleFrame: NSRect, notch: CGRect?),
+        display: MenuBarBlackoutDisplay,
+        around windows: [MenuBarBlackoutWindow]
+    ) {
+        guard !windows.isEmpty else { return }
+        // Convert each window to screen coordinates (origin at the bottom left).
+        let windowFrames = windows.map { window -> (frame: CGRect, radius: CGFloat) in
+            let rect = CGRect(x: geometry.frame.minX + window.bounds.minX - display.frame.minX,
+                              y: geometry.frame.maxY - (window.bounds.maxY - display.frame.minY),
+                              width: window.bounds.width, height: window.bounds.height)
+            return (frame: rect, radius: cornerRadius(of: window.id))
+        }
+        let menuBarBottom = geometry.visibleFrame.maxY + MenuBarBlackoutDecision.tolerance
+        let topEdgeMaxY = windowFrames
+            .filter { $0.frame.maxY >= geometry.visibleFrame.maxY - MenuBarBlackoutDecision.tolerance }
+            .map(\.frame.maxY)
+            .min()
+        let top = min(topEdgeMaxY ?? menuBarBottom, menuBarBottom)
+        let menuBar = NSRect(x: geometry.frame.minX, y: top, width: geometry.frame.width, height: geometry.frame.maxY - top)
+        let unionFrame = windowFrames
+            .map(\.frame)
+            .reduce(CGRect.null) { $0.union($1) }
+            .intersection(geometry.frame)
+        let openings = MenuBarBlackoutDecision.frameOpenings(
+            windows: windowFrames,
+            frameArea: unionFrame,
+            menuBarBottom: menuBarBottom
+        )
+        let overlay: MenuBarBlackoutOverlay
+        if let existing = overlays[display.id] {
+            overlay = existing
+        } else {
+            let created = MenuBarBlackoutOverlay { [weak self] in self?.restoreToEveryDesktop($0) }
+            let displayID = display.id
+            created.onHidden = { [weak self, weak created] in
+                guard let self, let created,
+                      self.overlays[displayID] === created,
+                      !created.isShown, !created.isWaitingToHide else { return }
+                self.overlays.removeValue(forKey: displayID)
+                created.releaseWindow()
+            }
+            overlays[display.id] = created
+            overlay = created
+        }
+        overlay.update(screen: geometry.frame, menuBar: menuBar,
+                       window: unionFrame, openings: openings, notch: geometry.notch)
         fadesAwaitingWallpaper.remove(display.id)
-        overlay.setShown(true, animated: true, reason: "a window fills the screen")
+        overlay.setShown(true, animated: true, reason: windows.count == 1 ? "a window fills the screen" : "windows fill the screen")
     }
 
     private func hideOverlay(on display: CGDirectDisplayID, animated: Bool, awaitingWallpaper: Bool = false,
@@ -1124,9 +1503,12 @@ final class MenuBarBlackoutController {
             fadesAwaitingWallpaper.insert(display)
             overlay.setShown(false, animated: true, after: wait, reason: reason)
         } else {
+            fadesAwaitingWallpaper.remove(display)
             overlay.setShown(false, animated: animated, quickly: quickly, reason: reason)
         }
-        if !animated { overlays[display] = nil }
+        if !animated {
+            overlays.removeValue(forKey: display)?.releaseWindow()
+        }
     }
 
     /// macOS changed the menu bar's text color. That happens once a wallpaper
@@ -1479,18 +1861,29 @@ final class MenuBarBlackoutController {
     /// Returns whether it did.
     @discardableResult
     private func restoreWallpaper(on screen: NSScreen) -> Bool {
-        guard !swaps.isEmpty, let current = workspace.desktopImageURL(for: screen),
-              isBandedCopy(current) else { return false }
-        guard let swap = swaps[current.lastPathComponent] else { return false }
+        guard let current = workspace.desktopImageURL(for: screen), isBandedCopy(current) else { return false }
         let fileManager = FileManager.default
-        let original = fileManager.fileExists(atPath: swap.originalPath)
-            ? URL(fileURLWithPath: swap.originalPath)
-            : URL(fileURLWithPath: swap.plainCopyPath)
-        let options = fileManager.fileExists(atPath: swap.originalPath)
-            ? swap.options
-            : [.imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue, .allowClipping: true]
+        let original: URL
+        let options: [NSWorkspace.DesktopImageOptionKey: Any]
+        if let swap = swaps[current.lastPathComponent] {
+            original = fileManager.fileExists(atPath: swap.originalPath)
+                ? URL(fileURLWithPath: swap.originalPath)
+                : URL(fileURLWithPath: swap.plainCopyPath)
+            options = fileManager.fileExists(atPath: swap.originalPath)
+                ? swap.options
+                : [.imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue, .allowClipping: true]
+        } else {
+            let name = current.lastPathComponent
+            guard name.hasSuffix("-band.jpg") else { return false }
+            let plainName = String(name.dropLast("-band.jpg".count)) + "-plain.jpg"
+            let plainURL = Self.copiesDirectory.appendingPathComponent(plainName)
+            guard fileManager.fileExists(atPath: plainURL.path) else { return false }
+            original = plainURL
+            options = [.imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue, .allowClipping: true]
+        }
         do {
             try workspace.setDesktopImageURL(original, for: screen, options: options)
+            dockAwayDebugLog("Menu bar blackout: restored original wallpaper")
             return true
         } catch {
             dockAwayDebugLog("Menu bar blackout: couldn't restore the wallpaper: \(error.localizedDescription)")
@@ -1608,53 +2001,92 @@ final class MenuBarBlackoutController {
                                                  fill: [CGFloat]?, pixelSize: CGSize, bandHeight: Int,
                                                  cornerRadius: CGFloat, windowShape: CGPath,
                                                  banded: URL, plain: URL, directory: URL) -> WallpaperCopies {
-        guard bandHeight > 0,
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              CGImageSourceGetCount(source) == 1,
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: Int(pixelSize.width), height: Int(pixelSize.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return .uncopyable }
+        autoreleasepool {
+            guard bandHeight > 0,
+                  let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceGetCount(source) == 1 else { return .uncopyable }
 
-        let scaling = NSImageScaling(rawValue: scalingValue) ?? .scaleProportionallyUpOrDown
-        let fillColor = fill.flatMap { $0.count == 4 ? CGColor(srgbRed: $0[0], green: $0[1], blue: $0[2], alpha: $0[3]) : nil }
-            ?? CGColor(gray: 0, alpha: 1)
-        context.setFillColor(fillColor)
-        context.fill(CGRect(origin: .zero, size: pixelSize))
-        context.interpolationQuality = .high
-        context.draw(image, in: MenuBarBlackoutDecision.wallpaperRect(
-            imageSize: CGSize(width: image.width, height: image.height), canvas: pixelSize,
-            scaling: scaling, allowClipping: allowClipping))
-        guard let plainImage = context.makeImage() else { return .uncopyable }
+            let scaling = NSImageScaling(rawValue: scalingValue) ?? .scaleProportionallyUpOrDown
+            let image: CGImage?
+            if scaling != .scaleNone,
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let rawWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let rawHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+               rawWidth > 0, rawHeight > 0 {
+                let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                let sourceSize = orientation >= 5
+                    ? CGSize(width: rawHeight, height: rawWidth)
+                    : CGSize(width: rawWidth, height: rawHeight)
+                let drawRect = MenuBarBlackoutDecision.wallpaperRect(
+                    imageSize: sourceSize,
+                    canvas: pixelSize,
+                    scaling: scaling,
+                    allowClipping: allowClipping
+                )
+                let targetMax = Int(ceil(max(drawRect.width, drawRect.height)))
+                let sourceMax = Int(ceil(max(sourceSize.width, sourceSize.height)))
+                if sourceMax > targetMax && targetMax > 0 {
+                    image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: targetMax,
+                        kCGImageSourceShouldCache: false
+                    ] as CFDictionary)
+                } else {
+                    image = CGImageSourceCreateImageAtIndex(source, 0, [
+                        kCGImageSourceShouldCache: false
+                    ] as CFDictionary)
+                }
+            } else {
+                image = CGImageSourceCreateImageAtIndex(source, 0, [
+                    kCGImageSourceShouldCache: false
+                ] as CFDictionary)
+            }
 
-        // Bitmap contexts put row zero at the bottom, so the band is at the top.
-        let bandRect = CGRect(x: 0, y: Int(pixelSize.height) - bandHeight, width: Int(pixelSize.width), height: bandHeight)
-        if let luminance = averageLuminance(of: plainImage, in: bandRect),
-           luminance < MenuBarBlackoutDecision.darkBandLuminance {
-            return .alreadyDark
+            guard let image,
+                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let context = CGContext(data: nil, width: Int(pixelSize.width), height: Int(pixelSize.height),
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return .uncopyable }
+
+            let fillColor = fill.flatMap { $0.count == 4 ? CGColor(srgbRed: $0[0], green: $0[1], blue: $0[2], alpha: $0[3]) : nil }
+                ?? CGColor(gray: 0, alpha: 1)
+            context.setFillColor(fillColor)
+            context.fill(CGRect(origin: .zero, size: pixelSize))
+            context.interpolationQuality = .high
+            context.draw(image, in: MenuBarBlackoutDecision.wallpaperRect(
+                imageSize: CGSize(width: image.width, height: image.height), canvas: pixelSize,
+                scaling: scaling, allowClipping: allowClipping))
+            guard let plainImage = context.makeImage() else { return .uncopyable }
+
+            // Bitmap contexts put row zero at the bottom, so the band is at the top.
+            let bandRect = CGRect(x: 0, y: Int(pixelSize.height) - bandHeight, width: Int(pixelSize.width), height: bandHeight)
+            if let luminance = averageLuminance(of: plainImage, in: bandRect),
+               luminance < MenuBarBlackoutDecision.darkBandLuminance {
+                return .alreadyDark
+            }
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            context.fill(bandRect)
+            // And the gaps beside a filling window's rounded top corners. The
+            // window hides the rest, so they come in black with the band as the
+            // desktop slides in, rather than when the black over it fades in.
+            for square in MenuBarBlackoutDecision.wallpaperCornerRects(canvas: pixelSize, bandHeight: bandHeight,
+                                                                       radius: cornerRadius) {
+                context.saveGState()
+                context.clip(to: square)
+                context.addRect(square)
+                context.addPath(windowShape)
+                context.fillPath(using: .evenOdd)
+                context.restoreGState()
+            }
+            guard let bandedImage = context.makeImage() else { return .uncopyable }
+
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch { return .uncopyable }
+            guard writeJPEG(plainImage, to: plain), writeJPEG(bandedImage, to: banded) else { return .uncopyable }
+            return .copies(banded: banded, plain: plain)
         }
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(bandRect)
-        // And the gaps beside a filling window's rounded top corners. The
-        // window hides the rest, so they come in black with the band as the
-        // desktop slides in, rather than when the black over it fades in.
-        for square in MenuBarBlackoutDecision.wallpaperCornerRects(canvas: pixelSize, bandHeight: bandHeight,
-                                                                   radius: cornerRadius) {
-            context.saveGState()
-            context.clip(to: square)
-            context.addRect(square)
-            context.addPath(windowShape)
-            context.fillPath(using: .evenOdd)
-            context.restoreGState()
-        }
-        guard let bandedImage = context.makeImage() else { return .uncopyable }
-
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch { return .uncopyable }
-        guard writeJPEG(plainImage, to: plain), writeJPEG(bandedImage, to: banded) else { return .uncopyable }
-        return .copies(banded: banded, plain: plain)
     }
 
     nonisolated private static func writeJPEG(_ image: CGImage, to url: URL) -> Bool {
@@ -1718,10 +2150,12 @@ final class MenuBarBlackoutController {
     }
 }
 
-/// The black menu bar and thin frame around the window filling one display.
+/// The black menu bar and thin frame around the window filling one display,
+/// rendered in thin perimeter strip windows so the interior of the screen
+/// allocates zero WindowServer backing store.
 @MainActor
 final class MenuBarBlackoutOverlay {
-    private let frame = MenuBarBlackoutPanel(content: MenuBarBlackoutFrameView())
+    private var coordinator: MenuBarBlackoutStripCoordinator? = MenuBarBlackoutStripCoordinator()
     /// Whether it's showing or sweeping in, rather than hidden or sweeping out.
     private(set) var isShown = false
     /// Cancels a delayed sweep out when the black is wanted again first.
@@ -1735,46 +2169,79 @@ final class MenuBarBlackoutOverlay {
     /// For when the menu bar text is already, or about to be, black.
     private static let quickWipeDuration: TimeInterval = 0.6
     private let restoreToEveryDesktop: (NSWindow) -> Void
+    /// Called once a hide/close sweep finishes and the overlay is fully hidden.
+    var onHidden: (() -> Void)?
 
     init(restoreToEveryDesktop: @escaping (NSWindow) -> Void) {
         self.restoreToEveryDesktop = restoreToEveryDesktop
     }
 
+    var stripWindows: [NSWindow] { coordinator?.allPanels ?? [] }
+    var activeStripWindows: [NSWindow] { coordinator?.activePanels ?? [] }
+
+    func releaseWindow() {
+        fadeGeneration += 1
+        fadeOutWaiting = false
+        barCoveredAt = 0
+        coordinator?.releaseAll()
+        coordinator = nil
+    }
+
     var isWaitingToHide: Bool { fadeOutWaiting }
 
-    var hasNotch: Bool { frameView?.notch != nil }
+    var hasNotch: Bool { coordinator?.notch != nil }
 
     var remainingBarCoverDelay: TimeInterval {
         max(0, barCoveredAt - ProcessInfo.processInfo.systemUptime)
     }
 
-    private var windows: [MenuBarBlackoutPanel] { [frame] }
-
-    private func orderFront(_ windows: [MenuBarBlackoutPanel]) {
+    private func orderFront(_ windows: [NSWindow]) {
         windows.forEach { restoreToEveryDesktop($0); $0.orderFrontRegardless() }
     }
 
     /// Everything in screen coordinates (origin at the bottom left).
     func update(screen: NSRect, menuBar: NSRect, window: CGRect, opening: CGRect, radius: CGFloat,
                 notch: CGRect? = nil) {
-        if frame.frame != screen { frame.setFrame(screen, display: false) }
+        update(screen: screen, menuBar: menuBar, window: window,
+               openings: [MenuBarBlackoutOpening(rect: opening, radius: radius)],
+               notch: notch)
+    }
+
+    /// Everything in screen coordinates (origin at the bottom left).
+    func update(screen: NSRect, menuBar: NSRect, window: CGRect, openings: [MenuBarBlackoutOpening],
+                notch: CGRect? = nil) {
+        if coordinator == nil {
+            coordinator = MenuBarBlackoutStripCoordinator()
+        }
         func local(_ rect: CGRect) -> CGRect { rect.offsetBy(dx: -screen.minX, dy: -screen.minY) }
-        (frame.contentView as? MenuBarBlackoutFrameView)?.update(menuBar: local(menuBar), window: local(window),
-                                                                  opening: local(opening), radius: radius)
-        frameView?.notch = notch.map(local)
+        let localOpenings = openings.map { MenuBarBlackoutOpening(rect: local($0.rect), radius: $0.radius) }
+        coordinator?.update(
+            screenOrigin: screen.origin,
+            screenSize: screen.size,
+            menuBar: local(menuBar),
+            window: local(window),
+            openings: localOpenings,
+            notch: notch.map(local),
+            isOverlayShown: isShown,
+            restoreToEveryDesktop: restoreToEveryDesktop
+        )
     }
 
     /// Sweeps in or out. A sweep out can wait, keeping the black solid meanwhile.
     func setShown(_ shown: Bool, animated: Bool, after delay: TimeInterval = 0, quickly: Bool = false,
                   reason: String) {
         guard animated else {
+            if shown != isShown || fadeOutWaiting || coordinator?.isSweeping == true {
+                dockAwayDebugLog("Menu bar blackout: \(shown ? "show" : "hide") (immediate) — \(reason)")
+            }
             fadeGeneration += 1
             fadeOutWaiting = false
             barCoveredAt = 0
             isShown = shown
-            windows.forEach { $0.contentView?.alphaValue = shown ? 1 : 0 }
-            frameView?.setRevealed(shown)
-            if shown { orderFront(windows) } else { windows.forEach { $0.orderOut(nil) } }
+            let active = activeStripWindows
+            active.forEach { $0.contentView?.alphaValue = shown ? 1 : 0 }
+            coordinator?.setRevealed(shown)
+            if shown { orderFront(active) } else { stripWindows.forEach { $0.orderOut(nil) } }
             return
         }
         // Repeating the same request, as every check does, keeps a pending sweep.
@@ -1795,20 +2262,19 @@ final class MenuBarBlackoutOverlay {
         }
     }
 
-    private var frameView: MenuBarBlackoutFrameView? { frame.contentView as? MenuBarBlackoutFrameView }
-
     /// Ends a sweep that's under way at once, where it was heading: fully
     /// open, or hidden.
     func finishSweep() {
         barCoveredAt = 0
-        guard let frameView, frameView.isSweeping else { return }
+        guard let coordinator, coordinator.isSweeping else { return }
         if isShown {
-            frameView.setRevealed(true)
+            coordinator.setRevealed(true)
         } else {
             fadeGeneration += 1
             fadeOutWaiting = false
-            frameView.setRevealed(false)
-            windows.forEach { $0.orderOut(nil) }
+            coordinator.setRevealed(false)
+            stripWindows.forEach { $0.orderOut(nil) }
+            onHidden?()
         }
         // Onto the screen before macOS pictures the desktops.
         CATransaction.flush()
@@ -1822,28 +2288,32 @@ final class MenuBarBlackoutOverlay {
         sweep(shown: false)
     }
 
-    /// Sweeps the black through its mask's path, so Core Animation runs the
+    /// Sweeps the black through its clips, so Core Animation runs the
     /// sweep and work on DockAway's main thread can't make it stall.
     private func sweep(shown: Bool, quickly: Bool = false) {
-        let windows = self.windows
-        if shown { orderFront(windows) }
+        let active = activeStripWindows
+        if shown { orderFront(active) }
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             barCoveredAt = 0
-            windows.forEach { $0.contentView?.alphaValue = shown ? 1 : 0 }
-            frameView?.setRevealed(shown)
-            if !shown { windows.forEach { $0.orderOut(nil) } }
+            active.forEach { $0.contentView?.alphaValue = shown ? 1 : 0 }
+            coordinator?.setRevealed(shown)
+            if !shown {
+                stripWindows.forEach { $0.orderOut(nil) }
+                onHidden?()
+            }
             return
         }
         let generation = fadeGeneration
         let overlay = self
-        frameView?.alphaValue = 1
+        active.forEach { $0.contentView?.alphaValue = 1 }
         let duration = quickly ? Self.quickWipeDuration : (shown ? Self.wipeInDuration : Self.wipeOutDuration)
-        frameView?.setRevealed(shown, duration: duration) {
+        coordinator?.setRevealed(shown, duration: duration) {
             // A later sweep in wins over this one finishing.
             guard !shown, overlay.fadeGeneration == generation else { return }
-            windows.forEach { $0.orderOut(nil) }
+            overlay.stripWindows.forEach { $0.orderOut(nil) }
+            overlay.onHidden?()
         }
-        barCoveredAt = (shown && frameView?.isSweeping == true)
+        barCoveredAt = (shown && coordinator?.isSweeping == true)
             ? ProcessInfo.processInfo.systemUptime + duration
             : 0
     }
@@ -1878,12 +2348,86 @@ private final class MenuBarBlackoutPanel: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-/// The black menu bar and thin frame down the window's sides, around an
-/// opening rounded like the window's corners, traced with a thin gray line
-/// like a window's border. Built from plain composited layers and tiny
-/// pre-rendered corner/flare images so Core Animation never asks the window
-/// server to scan-convert screen-sized paths during a sweep.
-private final class MenuBarBlackoutFrameView: NSView {
+private final class MenuBarBlackoutStripView: NSView {
+    var onBackingScaleChanged: (() -> Void)?
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {}
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        onBackingScaleChanged?()
+    }
+}
+
+@MainActor
+private final class MenuBarBlackoutStrip {
+    let stripView: MenuBarBlackoutStripView
+    let panel: MenuBarBlackoutPanel
+    let clip = CALayer()
+    private(set) var windowOriginInScreenLocal: CGPoint = .zero
+
+    var hasNonEmptyFrame: Bool { panel.frame.width > 0 && panel.frame.height > 0 }
+
+    init(noActions: [String: CAAction]) {
+        stripView = MenuBarBlackoutStripView()
+        panel = MenuBarBlackoutPanel(content: stripView)
+        clip.anchorPoint = .zero
+        clip.masksToBounds = true
+        clip.actions = noActions
+        stripView.layer?.addSublayer(clip)
+    }
+
+    @discardableResult
+    func configureWindow(screenOrigin: CGPoint, localRect: CGRect) -> Bool {
+        if localRect.isNull || localRect.isEmpty {
+            panel.orderOut(nil)
+            windowOriginInScreenLocal = .zero
+            if panel.frame != .zero { panel.setFrame(.zero, display: false) }
+            return false
+        }
+        let x0 = floor(localRect.minX)
+        let y0 = floor(localRect.minY)
+        let x1 = ceil(localRect.maxX)
+        let y1 = ceil(localRect.maxY)
+        let alignedLocal = CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+        windowOriginInScreenLocal = alignedLocal.origin
+        let screenFrame = alignedLocal.offsetBy(dx: screenOrigin.x, dy: screenOrigin.y)
+        if panel.frame != screenFrame {
+            panel.setFrame(screenFrame, display: false)
+        }
+        return true
+    }
+
+    func setClip(to localRect: CGRect) {
+        clip.position = CGPoint(
+            x: localRect.minX - windowOriginInScreenLocal.x,
+            y: localRect.minY - windowOriginInScreenLocal.y
+        )
+        clip.bounds = localRect
+    }
+
+    func release() {
+        panel.orderOut(nil)
+        panel.contentView = nil
+        panel.close()
+    }
+}
+
+/// Coordinates the 5 base perimeter strip windows (`bar`, `left`, `right`,
+/// `top`, `bottom`) plus any narrow seam strip windows for multi-window tiled
+/// layouts so Core Animation runs 120 Hz sweeps with minimal WindowServer
+/// backing memory.
+@MainActor
+private final class MenuBarBlackoutStripCoordinator {
     /// The solid middle of the black menu bar, centered on the notch, with its
     /// lower corners rounded like the notch.
     private let barBody = CALayer()
@@ -1891,14 +2435,17 @@ private final class MenuBarBlackoutFrameView: NSView {
     /// horizontal position moves during a sweep.
     private let leftFlare = CALayer()
     private let rightFlare = CALayer()
-    /// Keeps the bar to the menu bar.
-    private let barClip = CALayer()
-    /// Narrow perimeter clips covering the frame down the sides, top, and
-    /// bottom around the opening, leaving the middle of the screen untouched.
-    private let leftDropClip = CALayer()
-    private let rightDropClip = CALayer()
-    private let topDropClip = CALayer()
-    private let bottomDropClip = CALayer()
+    /// The 5 fixed base perimeter strip windows.
+    private let barStrip: MenuBarBlackoutStrip
+    private let leftStrip: MenuBarBlackoutStrip
+    private let rightStrip: MenuBarBlackoutStrip
+    private let topStrip: MenuBarBlackoutStrip
+    private let bottomStrip: MenuBarBlackoutStrip
+    private var barClip: CALayer { barStrip.clip }
+    private var leftDropClip: CALayer { leftStrip.clip }
+    private var rightDropClip: CALayer { rightStrip.clip }
+    private var topDropClip: CALayer { topStrip.clip }
+    private var bottomDropClip: CALayer { bottomStrip.clip }
     private let topLeftCorner = CALayer()
     private let bottomLeftCorner = CALayer()
     private let leftEdgeBlack = CALayer()
@@ -1911,8 +2458,17 @@ private final class MenuBarBlackoutFrameView: NSView {
     private let topEdgeBorder = CALayer()
     private let bottomEdgeBlack = CALayer()
     private let bottomEdgeBorder = CALayer()
-    private var geometry: [CGRect] = []
-    private var radius: CGFloat = 0
+    private var topDynamicLayers: [CALayer] = []
+    private var bottomDynamicLayers: [CALayer] = []
+    private var leftDynamicLayers: [CALayer] = []
+    private var rightDynamicLayers: [CALayer] = []
+    private var seamStrips: [(strip: MenuBarBlackoutStrip, band: CGRect)] = []
+    private var screenOrigin: CGPoint = .zero
+    private var screenSize: CGSize = .zero
+    private var bounds: CGRect { CGRect(origin: .zero, size: screenSize) }
+    private var menuBarRect: CGRect = .zero
+    private var windowRect: CGRect = .zero
+    private var openings: [MenuBarBlackoutOpening] = []
     private var frameArea: CGRect = .zero
     private var leftBand: CGRect = .zero
     private var rightBand: CGRect = .zero
@@ -1922,11 +2478,13 @@ private final class MenuBarBlackoutFrameView: NSView {
     private var isRevealed = false
     /// The band's current width, from one end's outer edge to the other's.
     private var wipeWidth: CGFloat = 0
-    /// The camera housing, in this view's coordinates.
+    /// The camera housing, in screen-local coordinates.
     var notch: CGRect? {
         didSet {
             guard notch != oldValue, barBody.animation(forKey: "wipe") == nil else { return }
-            needsLayout = true
+            wipeWidth = wipeWidth(revealed: isRevealed)
+            wipeDrop = isRevealed ? 1 : 0
+            applyVisualState(width: wipeWidth, drop: wipeDrop, settle: isRevealed ? 0 : 1)
         }
     }
     /// The notch's rounded lower corners.
@@ -2006,17 +2564,22 @@ private final class MenuBarBlackoutFrameView: NSView {
     private static let borderColor = NSColor(white: 1, alpha: 0.12).cgColor
     private static let borderWidth: CGFloat = 0.5
 
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() {}
+    private var allStrips: [MenuBarBlackoutStrip] {
+        [barStrip, leftStrip, rightStrip, topStrip, bottomStrip] + seamStrips.map(\.strip)
+    }
+    var allPanels: [NSWindow] { allStrips.map(\.panel) }
+    var activePanels: [NSWindow] { allStrips.filter(\.hasNonEmptyFrame).map(\.panel) }
 
     private var currentBackingScale: CGFloat {
-        max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        max(1, barStrip.panel.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
     }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
+    init() {
+        barStrip = MenuBarBlackoutStrip(noActions: Self.noActions)
+        leftStrip = MenuBarBlackoutStrip(noActions: Self.noActions)
+        rightStrip = MenuBarBlackoutStrip(noActions: Self.noActions)
+        topStrip = MenuBarBlackoutStrip(noActions: Self.noActions)
+        bottomStrip = MenuBarBlackoutStrip(noActions: Self.noActions)
 
         barBody.anchorPoint = CGPoint(x: 0.5, y: 1)
         barBody.backgroundColor = NSColor.black.cgColor
@@ -2050,52 +2613,42 @@ private final class MenuBarBlackoutFrameView: NSView {
             bottomDropClip.addSublayer(sublayer)
         }
 
-        // Each clip's own coordinates are the view's, so the layers inside
-        // use the view's coordinates however the clip moves.
-        let clips = [barClip, leftDropClip, rightDropClip, topDropClip, bottomDropClip]
-        for clip in clips {
-            clip.anchorPoint = .zero
-            clip.masksToBounds = true
-            layer?.addSublayer(clip)
-        }
-        let allLayers = clips + [
+        let allLayers = [
             barBody, leftFlare, rightFlare,
             topLeftCorner, bottomLeftCorner, leftEdgeBlack, leftEdgeBorder,
             topRightCorner, bottomRightCorner, rightEdgeBlack, rightEdgeBorder,
             topEdgeBlack, topEdgeBorder, bottomEdgeBlack, bottomEdgeBorder
         ]
-        let noActions: [String: CAAction] = [
-            "position": NSNull(), "bounds": NSNull(), "frame": NSNull(),
-            "cornerRadius": NSNull(), "contents": NSNull(), "hidden": NSNull()
-        ]
         for item in allLayers {
             if item !== barBody && item !== leftFlare && item !== rightFlare {
                 item.anchorPoint = .zero
             }
-            item.actions = noActions
+            item.actions = Self.noActions
+        }
+        barStrip.stripView.onBackingScaleChanged = { [weak self] in
+            self?.handleBackingScaleChanged()
         }
         ensureFlareImages(scale: currentBackingScale)
     }
 
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
+    private static let noActions: [String: CAAction] = [
+        "position": NSNull(), "bounds": NSNull(), "frame": NSNull(),
+        "cornerRadius": NSNull(), "contents": NSNull(), "hidden": NSNull()
+    ]
+
+    private func handleBackingScaleChanged() {
         let scale = currentBackingScale
         guard scale != renderedScale else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         ensureFlareImages(scale: scale)
-        if geometry.count == 3 {
-            rebuildFrameLayers(menuBar: geometry[0], window: geometry[1], opening: geometry[2],
-                               radius: radius, scale: scale)
+        if !openings.isEmpty {
+            rebuildFrameLayers(menuBar: menuBarRect, window: windowRect,
+                               openings: openings, scale: scale)
+            configureBaseStripWindows(menuBar: menuBarRect)
             applyVisualState(width: wipeWidth, drop: wipeDrop, settle: isRevealed ? 0 : 1)
         }
         CATransaction.commit()
-    }
-
-    /// Clips `clip` to `rect`, in the view's coordinates.
-    private static func setClip(_ clip: CALayer, to rect: CGRect) {
-        clip.position = rect.origin
-        clip.bounds = rect
     }
 
     private func ensureFlareImages(scale: CGFloat) {
@@ -2166,7 +2719,90 @@ private final class MenuBarBlackoutFrameView: NSView {
         return context.makeImage()
     }
 
-    private var menuBarHeight: CGFloat { geometry.first.map { bounds.maxY - $0.minY } ?? 0 }
+    /// Renders a black tile punched with one or more rounded window openings
+    /// and subtle borders along each exposed curve and gap edge, masking out
+    /// neighboring openings individually so triple overlaps never invert parity.
+    private static func makeTileImage(tileRect: CGRect, frameArea: CGRect,
+                                      openings: [MenuBarBlackoutOpening], scale: CGFloat) -> CGImage? {
+        guard tileRect.width > 0, tileRect.height > 0 else { return nil }
+        let pw = max(1, Int((tileRect.width * scale).rounded()))
+        let ph = max(1, Int((tileRect.height * scale).rounded()))
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.scaleBy(x: CGFloat(pw) / tileRect.width, y: CGFloat(ph) / tileRect.height)
+        context.translateBy(x: -tileRect.minX, y: -tileRect.minY)
+        let fillRect = tileRect.intersection(frameArea)
+        guard !fillRect.isNull, !fillRect.isEmpty else { return context.makeImage() }
+
+        let nearby = openings.filter { $0.rect.insetBy(dx: -2, dy: -2).intersects(tileRect) }
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(fillRect)
+        context.setBlendMode(.clear)
+        for opening in nearby {
+            context.addPath(roundedRect(opening.rect, radius: opening.radius))
+            context.fillPath()
+        }
+        context.setBlendMode(.normal)
+        let inset = borderWidth / 2
+        let neighborExpansion = borderWidth + 0.25
+        context.setStrokeColor(borderColor)
+        context.setLineWidth(borderWidth)
+        for (index, opening) in nearby.enumerated() {
+            context.saveGState()
+            context.clip(to: tileRect)
+            for (otherIndex, other) in nearby.enumerated() where otherIndex != index {
+                let expanded = other.rect.insetBy(dx: -neighborExpansion, dy: -neighborExpansion)
+                guard expanded.intersects(tileRect) else { continue }
+                let mask = CGMutablePath()
+                mask.addRect(tileRect)
+                mask.addPath(roundedRect(expanded, radius: other.radius + neighborExpansion))
+                context.addPath(mask)
+                context.clip(using: .evenOdd)
+            }
+            let strokeRect = opening.rect.insetBy(dx: inset, dy: inset)
+            context.addPath(roundedRect(strokeRect, radius: max(0, opening.radius - inset)))
+            context.strokePath()
+            context.restoreGState()
+        }
+        return context.makeImage()
+    }
+
+    private static func mergeIntervals(_ intervals: [(CGFloat, CGFloat)]) -> [(CGFloat, CGFloat)] {
+        guard !intervals.isEmpty else { return [] }
+        let sorted = intervals.sorted { $0.0 < $1.0 }
+        var merged: [(CGFloat, CGFloat)] = [sorted[0]]
+        for interval in sorted.dropFirst() {
+            if interval.0 <= merged[merged.count - 1].1 + 0.01 {
+                merged[merged.count - 1].1 = max(merged[merged.count - 1].1, interval.1)
+            } else {
+                merged.append(interval)
+            }
+        }
+        return merged
+    }
+
+    private static func mergeRects(_ rects: [CGRect]) -> [CGRect] {
+        var merged = rects.filter { !$0.isEmpty }
+        var changed = true
+        while changed {
+            changed = false
+            var next: [CGRect] = []
+            for rect in merged {
+                if let index = next.firstIndex(where: { $0.insetBy(dx: -0.01, dy: -0.01).intersects(rect) }) {
+                    next[index] = next[index].union(rect)
+                    changed = true
+                } else {
+                    next.append(rect)
+                }
+            }
+            merged = next
+        }
+        return merged
+    }
+
+    private var menuBarHeight: CGFloat { menuBarRect.isEmpty ? 0 : bounds.maxY - menuBarRect.minY }
 
     /// Wide enough that both shaped ends are past the screen's edges.
     private var revealedWidth: CGFloat { bounds.width + 2 * Self.endLength }
@@ -2291,14 +2927,93 @@ private final class MenuBarBlackoutFrameView: NSView {
         rightFlare.bounds = flareBounds
 
         let dr = dropRect(width: width, drop: drop)
-        Self.setClip(leftDropClip, to: Self.clippedBandRect(leftBand, by: dr))
-        Self.setClip(rightDropClip, to: Self.clippedBandRect(rightBand, by: dr))
-        Self.setClip(topDropClip, to: Self.clippedBandRect(topBand, by: dr))
-        Self.setClip(bottomDropClip, to: Self.clippedBandRect(bottomBand, by: dr))
+        leftStrip.setClip(to: Self.clippedBandRect(leftBand, by: dr))
+        rightStrip.setClip(to: Self.clippedBandRect(rightBand, by: dr))
+        topStrip.setClip(to: Self.clippedBandRect(topBand, by: dr))
+        bottomStrip.setClip(to: Self.clippedBandRect(bottomBand, by: dr))
+        for entry in seamStrips {
+            entry.strip.setClip(to: Self.clippedBandRect(entry.band, by: dr))
+        }
     }
 
-    private func rebuildFrameLayers(menuBar: CGRect, window: CGRect, opening: CGRect,
-                                    radius: CGFloat, scale: CGFloat) {
+    private func clearDynamicLayers() {
+        for layer in topDynamicLayers + bottomDynamicLayers + leftDynamicLayers + rightDynamicLayers {
+            layer.removeFromSuperlayer()
+        }
+        topDynamicLayers.removeAll()
+        bottomDynamicLayers.removeAll()
+        leftDynamicLayers.removeAll()
+        rightDynamicLayers.removeAll()
+        for entry in seamStrips {
+            entry.strip.release()
+        }
+        seamStrips.removeAll()
+    }
+
+    func releaseAll() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearDynamicLayers()
+        for item in [topLeftCorner, bottomLeftCorner, topRightCorner, bottomRightCorner, leftFlare, rightFlare] {
+            item.contents = nil
+        }
+        openings.removeAll()
+        for strip in [barStrip, leftStrip, rightStrip, topStrip, bottomStrip] {
+            strip.release()
+        }
+        CATransaction.commit()
+    }
+
+    private func configureBaseStripWindows(menuBar: CGRect) {
+        let barWindowHeight = max(menuBar.height, notch.map { $0.height + Self.extraNotchDepth } ?? 0)
+        let barWindowLocal = barWindowHeight > 0
+            ? CGRect(x: 0, y: screenSize.height - barWindowHeight, width: screenSize.width, height: barWindowHeight)
+            : .zero
+        barStrip.configureWindow(screenOrigin: screenOrigin, localRect: barWindowLocal)
+        leftStrip.configureWindow(screenOrigin: screenOrigin, localRect: leftBand)
+        rightStrip.configureWindow(screenOrigin: screenOrigin, localRect: rightBand)
+        topStrip.configureWindow(screenOrigin: screenOrigin, localRect: topBand)
+        bottomStrip.configureWindow(screenOrigin: screenOrigin, localRect: bottomBand)
+        barStrip.setClip(to: menuBar)
+    }
+
+    private func addDynamicLayer(to parent: CALayer, tracking: inout [CALayer], frame: CGRect,
+                                 contents: CGImage? = nil, color: CGColor? = nil, scale: CGFloat = 1) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        let item = CALayer()
+        item.anchorPoint = .zero
+        item.actions = Self.noActions
+        item.frame = frame
+        if let contents {
+            item.contents = contents
+            item.contentsScale = scale
+        } else if let color {
+            item.backgroundColor = color
+        }
+        parent.addSublayer(item)
+        tracking.append(item)
+    }
+
+    private func addSeamClip(band: CGRect, contents: CGImage?, scale: CGFloat) {
+        guard band.width > 0, band.height > 0, let contents else { return }
+        let strip = MenuBarBlackoutStrip(noActions: Self.noActions)
+        guard strip.configureWindow(screenOrigin: screenOrigin, localRect: band) else {
+            strip.release()
+            return
+        }
+        let tile = CALayer()
+        tile.anchorPoint = .zero
+        tile.actions = Self.noActions
+        tile.frame = band
+        tile.contents = contents
+        tile.contentsScale = scale
+        strip.clip.addSublayer(tile)
+        seamStrips.append((strip: strip, band: band))
+    }
+
+    private func rebuildFrameLayers(menuBar: CGRect, window: CGRect,
+                                    openings: [MenuBarBlackoutOpening], scale: CGFloat) {
+        clearDynamicLayers()
         frameArea = CGRect(x: window.minX, y: window.minY, width: window.width,
                            height: max(0, menuBar.minY - window.minY))
         let allSublayers = [
@@ -2306,7 +3021,7 @@ private final class MenuBarBlackoutFrameView: NSView {
             topRightCorner, bottomRightCorner, rightEdgeBlack, rightEdgeBorder,
             topEdgeBlack, topEdgeBorder, bottomEdgeBlack, bottomEdgeBorder
         ]
-        guard !frameArea.isEmpty else {
+        guard !frameArea.isEmpty, !openings.isEmpty else {
             leftBand = .zero; rightBand = .zero; topBand = .zero; bottomBand = .zero
             for layer in allSublayers { layer.frame = .zero }
             for corner in [topLeftCorner, bottomLeftCorner, topRightCorner, bottomRightCorner] {
@@ -2315,29 +3030,96 @@ private final class MenuBarBlackoutFrameView: NSView {
             return
         }
 
-        let ext = min(radius > 0 ? ceil(radius * 1.6) + 2 : 2,
-                      floor(max(0, opening.width) / 2),
-                      floor(max(0, opening.height) / 2))
-        let leftMaxX = min(frameArea.maxX, max(frameArea.minX, ceil(opening.minX + ext)))
-        let rightMinX = max(leftMaxX, min(frameArea.maxX, floor(opening.maxX - ext)))
-        let tlMinY = max(frameArea.minY, min(frameArea.maxY, floor(opening.maxY - ext)))
-        let blMaxY = min(tlMinY, max(frameArea.minY, ceil(opening.minY + ext)))
+        if openings.count == 1 {
+            let opening = openings[0].rect
+            let radius = openings[0].radius
+            let ext = min(radius > 0 ? ceil(radius * 1.6) + 2 : 2,
+                          floor(max(0, opening.width) / 2),
+                          floor(max(0, opening.height) / 2))
+            let leftMaxX = min(frameArea.maxX, max(frameArea.minX, ceil(opening.minX + ext)))
+            let rightMinX = max(leftMaxX, min(frameArea.maxX, floor(opening.maxX - ext)))
+            let tlMinY = max(frameArea.minY, min(frameArea.maxY, floor(opening.maxY - ext)))
+            let blMaxY = min(tlMinY, max(frameArea.minY, ceil(opening.minY + ext)))
+
+            leftBand = CGRect(x: frameArea.minX, y: frameArea.minY,
+                              width: leftMaxX - frameArea.minX, height: frameArea.height)
+            rightBand = CGRect(x: rightMinX, y: frameArea.minY,
+                               width: frameArea.maxX - rightMinX, height: frameArea.height)
+            let centerWidth = max(0, rightMinX - leftMaxX)
+            let topBandMinY = max(blMaxY, min(frameArea.maxY, opening.maxY - Self.borderWidth))
+            topBand = CGRect(x: leftMaxX, y: topBandMinY, width: centerWidth, height: frameArea.maxY - topBandMinY)
+            let bottomBandMaxY = max(frameArea.minY, min(topBandMinY, opening.minY + Self.borderWidth))
+            bottomBand = CGRect(x: leftMaxX, y: frameArea.minY, width: centerWidth, height: bottomBandMaxY - frameArea.minY)
+
+            func setCorner(_ layer: CALayer, _ rect: CGRect) {
+                if rect.width > 0, rect.height > 0 {
+                    layer.frame = rect
+                    layer.contents = Self.makeCornerImage(tileRect: rect, frameArea: frameArea,
+                                                          opening: opening, radius: radius, scale: scale)
+                    layer.contentsScale = scale
+                } else {
+                    layer.frame = .zero
+                    layer.contents = nil
+                }
+            }
+            func setStrip(_ layer: CALayer, _ rect: CGRect) {
+                layer.frame = (rect.width > 0 && rect.height > 0) ? rect : .zero
+            }
+
+            let tlRect = CGRect(x: leftBand.minX, y: tlMinY, width: leftBand.width, height: frameArea.maxY - tlMinY)
+            let blRect = CGRect(x: leftBand.minX, y: frameArea.minY, width: leftBand.width, height: blMaxY - frameArea.minY)
+            let trRect = CGRect(x: rightBand.minX, y: tlMinY, width: rightBand.width, height: frameArea.maxY - tlMinY)
+            let brRect = CGRect(x: rightBand.minX, y: frameArea.minY, width: rightBand.width, height: blMaxY - frameArea.minY)
+            setCorner(topLeftCorner, tlRect)
+            setCorner(bottomLeftCorner, blRect)
+            setCorner(topRightCorner, trRect)
+            setCorner(bottomRightCorner, brRect)
+
+            let midY = blMaxY, midH = max(0, tlMinY - blMaxY)
+            let leftBlackX1 = max(leftBand.minX, min(leftBand.maxX, opening.minX))
+            let leftBorderX1 = max(leftBlackX1, min(leftBand.maxX, opening.minX + Self.borderWidth))
+            setStrip(leftEdgeBlack, CGRect(x: leftBand.minX, y: midY, width: leftBlackX1 - leftBand.minX, height: midH))
+            setStrip(leftEdgeBorder, CGRect(x: leftBlackX1, y: midY, width: leftBorderX1 - leftBlackX1, height: midH))
+
+            let rightBlackX0 = max(rightBand.minX, min(rightBand.maxX, opening.maxX))
+            let rightBorderX0 = min(rightBlackX0, max(rightBand.minX, opening.maxX - Self.borderWidth))
+            setStrip(rightEdgeBlack, CGRect(x: rightBlackX0, y: midY, width: rightBand.maxX - rightBlackX0, height: midH))
+            setStrip(rightEdgeBorder, CGRect(x: rightBorderX0, y: midY, width: rightBlackX0 - rightBorderX0, height: midH))
+
+            let topSplitY = max(topBand.minY, min(topBand.maxY, opening.maxY))
+            setStrip(topEdgeBlack, CGRect(x: topBand.minX, y: topSplitY, width: topBand.width, height: topBand.maxY - topSplitY))
+            setStrip(topEdgeBorder, CGRect(x: topBand.minX, y: topBand.minY, width: topBand.width, height: topSplitY - topBand.minY))
+
+            let bottomSplitY = max(bottomBand.minY, min(bottomBand.maxY, opening.minY))
+            setStrip(bottomEdgeBlack, CGRect(x: bottomBand.minX, y: bottomBand.minY, width: bottomBand.width, height: bottomSplitY - bottomBand.minY))
+            setStrip(bottomEdgeBorder, CGRect(x: bottomBand.minX, y: bottomSplitY, width: bottomBand.width, height: bottomBand.maxY - bottomSplitY))
+            return
+        }
+
+        // Multi-window tiled layout: keep outer bands strictly thin (splitting
+        // straight edge strips around junctions) and place every junction tile
+        // and interior gap strip into its own narrow seam clip.
+        let maxR = openings.map(\.radius).max() ?? 0
+        let ext = min(maxR > 0 ? ceil(maxR * 1.6) + 2 : 2,
+                      floor(frameArea.width / 2),
+                      floor(frameArea.height / 2))
+        let leftMaxX = min(frameArea.maxX, max(frameArea.minX, ceil(frameArea.minX + MenuBarBlackoutDecision.sideFrame + ext)))
+        let rightMinX = max(leftMaxX, min(frameArea.maxX, floor(frameArea.maxX - MenuBarBlackoutDecision.sideFrame - ext)))
+        let tlMinY = max(frameArea.minY, min(frameArea.maxY, floor(frameArea.maxY - MenuBarBlackoutDecision.topCover - ext)))
+        let blMaxY = min(tlMinY, max(frameArea.minY, ceil(frameArea.minY + ext)))
 
         leftBand = CGRect(x: frameArea.minX, y: frameArea.minY,
                           width: leftMaxX - frameArea.minX, height: frameArea.height)
         rightBand = CGRect(x: rightMinX, y: frameArea.minY,
                            width: frameArea.maxX - rightMinX, height: frameArea.height)
         let centerWidth = max(0, rightMinX - leftMaxX)
-        let topBandMinY = max(blMaxY, min(frameArea.maxY, opening.maxY - Self.borderWidth))
-        topBand = CGRect(x: leftMaxX, y: topBandMinY, width: centerWidth, height: frameArea.maxY - topBandMinY)
-        let bottomBandMaxY = max(frameArea.minY, min(topBandMinY, opening.minY + Self.borderWidth))
-        bottomBand = CGRect(x: leftMaxX, y: frameArea.minY, width: centerWidth, height: bottomBandMaxY - frameArea.minY)
+        let midY = blMaxY, midH = max(0, tlMinY - blMaxY)
 
-        func setCorner(_ layer: CALayer, _ rect: CGRect) {
+        func setMultiCorner(_ layer: CALayer, _ rect: CGRect) {
             if rect.width > 0, rect.height > 0 {
                 layer.frame = rect
-                layer.contents = Self.makeCornerImage(tileRect: rect, frameArea: frameArea,
-                                                      opening: opening, radius: radius, scale: scale)
+                layer.contents = Self.makeTileImage(tileRect: rect, frameArea: frameArea,
+                                                    openings: openings, scale: scale)
                 layer.contentsScale = scale
             } else {
                 layer.frame = .zero
@@ -2352,29 +3134,362 @@ private final class MenuBarBlackoutFrameView: NSView {
         let blRect = CGRect(x: leftBand.minX, y: frameArea.minY, width: leftBand.width, height: blMaxY - frameArea.minY)
         let trRect = CGRect(x: rightBand.minX, y: tlMinY, width: rightBand.width, height: frameArea.maxY - tlMinY)
         let brRect = CGRect(x: rightBand.minX, y: frameArea.minY, width: rightBand.width, height: blMaxY - frameArea.minY)
-        setCorner(topLeftCorner, tlRect)
-        setCorner(bottomLeftCorner, blRect)
-        setCorner(topRightCorner, trRect)
-        setCorner(bottomRightCorner, brRect)
+        setMultiCorner(topLeftCorner, tlRect)
+        setMultiCorner(bottomLeftCorner, blRect)
+        setMultiCorner(topRightCorner, trRect)
+        setMultiCorner(bottomRightCorner, brRect)
 
-        let midY = blMaxY, midH = max(0, tlMinY - blMaxY)
-        let leftBlackX1 = max(leftBand.minX, min(leftBand.maxX, opening.minX))
-        let leftBorderX1 = max(leftBlackX1, min(leftBand.maxX, opening.minX + Self.borderWidth))
-        setStrip(leftEdgeBlack, CGRect(x: leftBand.minX, y: midY, width: leftBlackX1 - leftBand.minX, height: midH))
-        setStrip(leftEdgeBorder, CGRect(x: leftBlackX1, y: midY, width: leftBorderX1 - leftBlackX1, height: midH))
+        // Top edge: detect uncovered vertical seams reaching into [tlMinY, frameArea.maxY].
+        var rawTopIntervals: [(CGFloat, CGFloat)] = []
+        for (index, opening) in openings.enumerated() where opening.rect.maxY >= tlMinY {
+            for x in [opening.rect.minX, opening.rect.maxX] where x > leftMaxX - ext && x < rightMinX + ext {
+                let deeplySpanned = openings.enumerated().contains { otherIndex, other in
+                    otherIndex != index
+                        && other.rect.minX <= x - other.radius
+                        && other.rect.maxX >= x + other.radius
+                        && other.rect.maxY >= frameArea.maxY - MenuBarBlackoutDecision.topCover - 0.1
+                }
+                if !deeplySpanned {
+                    let lo = max(leftMaxX, floor(x - ext))
+                    let hi = min(rightMinX, ceil(x + ext))
+                    if hi > lo { rawTopIntervals.append((lo, hi)) }
+                }
+            }
+        }
+        let topIntervals = Self.mergeIntervals(rawTopIntervals)
+        let defaultTopSplit = max(blMaxY, min(frameArea.maxY, frameArea.maxY - MenuBarBlackoutDecision.topCover))
+        if topIntervals.isEmpty {
+            let topBandMinY = max(blMaxY, min(frameArea.maxY, defaultTopSplit - Self.borderWidth))
+            topBand = CGRect(x: leftMaxX, y: topBandMinY, width: centerWidth, height: frameArea.maxY - topBandMinY)
+            setStrip(topEdgeBlack, CGRect(x: topBand.minX, y: defaultTopSplit, width: topBand.width, height: topBand.maxY - defaultTopSplit))
+            setStrip(topEdgeBorder, CGRect(x: topBand.minX, y: topBand.minY, width: topBand.width, height: defaultTopSplit - topBand.minY))
+        } else {
+            topEdgeBlack.frame = .zero
+            topEdgeBorder.frame = .zero
+            var spans: [(lo: CGFloat, hi: CGFloat, splitY: CGFloat)] = []
+            var cursor = leftMaxX
+            for (lo, hi) in topIntervals {
+                if lo > cursor {
+                    let midX = (cursor + lo) / 2
+                    let splitY = openings
+                        .filter { $0.rect.minX <= midX && $0.rect.maxX >= midX && $0.rect.maxY >= tlMinY }
+                        .map(\.rect.maxY)
+                        .max() ?? defaultTopSplit
+                    spans.append((cursor, lo, min(frameArea.maxY, max(blMaxY, splitY))))
+                }
+                let tileRect = CGRect(x: lo, y: tlMinY, width: hi - lo, height: frameArea.maxY - tlMinY)
+                addSeamClip(band: tileRect,
+                            contents: Self.makeTileImage(tileRect: tileRect, frameArea: frameArea, openings: openings, scale: scale),
+                            scale: scale)
+                cursor = hi
+            }
+            if cursor < rightMinX {
+                let midX = (cursor + rightMinX) / 2
+                let splitY = openings
+                    .filter { $0.rect.minX <= midX && $0.rect.maxX >= midX && $0.rect.maxY >= tlMinY }
+                    .map(\.rect.maxY)
+                    .max() ?? defaultTopSplit
+                spans.append((cursor, rightMinX, min(frameArea.maxY, max(blMaxY, splitY))))
+            }
+            let lowestSplit = spans.map(\.splitY).min() ?? defaultTopSplit
+            let topBandMinY = max(blMaxY, min(frameArea.maxY, lowestSplit - Self.borderWidth))
+            topBand = CGRect(x: leftMaxX, y: topBandMinY, width: centerWidth, height: frameArea.maxY - topBandMinY)
+            for span in spans {
+                let borderY0 = max(topBandMinY, span.splitY - Self.borderWidth)
+                addDynamicLayer(to: topDropClip, tracking: &topDynamicLayers,
+                                frame: CGRect(x: span.lo, y: span.splitY, width: span.hi - span.lo, height: frameArea.maxY - span.splitY),
+                                color: NSColor.black.cgColor)
+                addDynamicLayer(to: topDropClip, tracking: &topDynamicLayers,
+                                frame: CGRect(x: span.lo, y: borderY0, width: span.hi - span.lo, height: span.splitY - borderY0),
+                                color: Self.borderColor)
+            }
+        }
 
-        let rightBlackX0 = max(rightBand.minX, min(rightBand.maxX, opening.maxX))
-        let rightBorderX0 = min(rightBlackX0, max(rightBand.minX, opening.maxX - Self.borderWidth))
-        setStrip(rightEdgeBlack, CGRect(x: rightBlackX0, y: midY, width: rightBand.maxX - rightBlackX0, height: midH))
-        setStrip(rightEdgeBorder, CGRect(x: rightBorderX0, y: midY, width: rightBlackX0 - rightBorderX0, height: midH))
+        // Bottom edge: detect uncovered vertical seams reaching into [frameArea.minY, blMaxY].
+        var rawBottomIntervals: [(CGFloat, CGFloat)] = []
+        for (index, opening) in openings.enumerated() where opening.rect.minY <= blMaxY {
+            for x in [opening.rect.minX, opening.rect.maxX] where x > leftMaxX - ext && x < rightMinX + ext {
+                let deeplySpanned = openings.enumerated().contains { otherIndex, other in
+                    otherIndex != index
+                        && other.rect.minX <= x - other.radius
+                        && other.rect.maxX >= x + other.radius
+                        && other.rect.minY <= frameArea.minY + 0.1
+                }
+                if !deeplySpanned {
+                    let lo = max(leftMaxX, floor(x - ext))
+                    let hi = min(rightMinX, ceil(x + ext))
+                    if hi > lo { rawBottomIntervals.append((lo, hi)) }
+                }
+            }
+        }
+        let bottomIntervals = Self.mergeIntervals(rawBottomIntervals)
+        let topBandFloor = topBand.isEmpty ? frameArea.maxY : topBand.minY
+        if bottomIntervals.isEmpty {
+            let bottomBandMaxY = max(frameArea.minY, min(topBandFloor, frameArea.minY + Self.borderWidth))
+            bottomBand = CGRect(x: leftMaxX, y: frameArea.minY, width: centerWidth, height: bottomBandMaxY - frameArea.minY)
+            bottomEdgeBlack.frame = .zero
+            setStrip(bottomEdgeBorder, CGRect(x: bottomBand.minX, y: bottomBand.minY, width: bottomBand.width, height: bottomBand.height))
+        } else {
+            bottomEdgeBlack.frame = .zero
+            bottomEdgeBorder.frame = .zero
+            var spans: [(lo: CGFloat, hi: CGFloat, splitY: CGFloat)] = []
+            var cursor = leftMaxX
+            for (lo, hi) in bottomIntervals {
+                if lo > cursor {
+                    let midX = (cursor + lo) / 2
+                    let splitY = openings
+                        .filter { $0.rect.minX <= midX && $0.rect.maxX >= midX && $0.rect.minY <= blMaxY }
+                        .map(\.rect.minY)
+                        .min() ?? frameArea.minY
+                    spans.append((cursor, lo, max(frameArea.minY, min(topBandFloor, splitY))))
+                }
+                let tileRect = CGRect(x: lo, y: frameArea.minY, width: hi - lo, height: blMaxY - frameArea.minY)
+                addSeamClip(band: tileRect,
+                            contents: Self.makeTileImage(tileRect: tileRect, frameArea: frameArea, openings: openings, scale: scale),
+                            scale: scale)
+                cursor = hi
+            }
+            if cursor < rightMinX {
+                let midX = (cursor + rightMinX) / 2
+                let splitY = openings
+                    .filter { $0.rect.minX <= midX && $0.rect.maxX >= midX && $0.rect.minY <= blMaxY }
+                    .map(\.rect.minY)
+                    .min() ?? frameArea.minY
+                spans.append((cursor, rightMinX, max(frameArea.minY, min(topBandFloor, splitY))))
+            }
+            let highestSplit = spans.map(\.splitY).max() ?? frameArea.minY
+            let bottomBandMaxY = max(frameArea.minY, min(topBandFloor, highestSplit + Self.borderWidth))
+            bottomBand = CGRect(x: leftMaxX, y: frameArea.minY, width: centerWidth, height: bottomBandMaxY - frameArea.minY)
+            for span in spans {
+                let borderY1 = min(bottomBandMaxY, span.splitY + Self.borderWidth)
+                addDynamicLayer(to: bottomDropClip, tracking: &bottomDynamicLayers,
+                                frame: CGRect(x: span.lo, y: frameArea.minY, width: span.hi - span.lo, height: span.splitY - frameArea.minY),
+                                color: NSColor.black.cgColor)
+                addDynamicLayer(to: bottomDropClip, tracking: &bottomDynamicLayers,
+                                frame: CGRect(x: span.lo, y: span.splitY, width: span.hi - span.lo, height: borderY1 - span.splitY),
+                                color: Self.borderColor)
+            }
+        }
 
-        let topSplitY = max(topBand.minY, min(topBand.maxY, opening.maxY))
-        setStrip(topEdgeBlack, CGRect(x: topBand.minX, y: topSplitY, width: topBand.width, height: topBand.maxY - topSplitY))
-        setStrip(topEdgeBorder, CGRect(x: topBand.minX, y: topBand.minY, width: topBand.width, height: topSplitY - topBand.minY))
+        // Left edge: detect uncovered horizontal seams reaching into [frameArea.minX, leftMaxX].
+        var rawLeftIntervals: [(CGFloat, CGFloat)] = []
+        for (index, opening) in openings.enumerated() where opening.rect.minX <= leftMaxX {
+            for y in [opening.rect.minY, opening.rect.maxY] where y > blMaxY - ext && y < tlMinY + ext {
+                let deeplySpanned = openings.enumerated().contains { otherIndex, other in
+                    otherIndex != index
+                        && other.rect.minY <= y - other.radius
+                        && other.rect.maxY >= y + other.radius
+                        && other.rect.minX <= frameArea.minX + MenuBarBlackoutDecision.sideFrame + 0.1
+                }
+                if !deeplySpanned {
+                    let lo = max(blMaxY, floor(y - ext))
+                    let hi = min(tlMinY, ceil(y + ext))
+                    if hi > lo { rawLeftIntervals.append((lo, hi)) }
+                }
+            }
+        }
+        let leftIntervals = Self.mergeIntervals(rawLeftIntervals)
+        let defaultLeftSplit = max(leftBand.minX, min(leftBand.maxX, frameArea.minX + MenuBarBlackoutDecision.sideFrame))
+        if leftIntervals.isEmpty {
+            let leftBorderX1 = max(defaultLeftSplit, min(leftBand.maxX, defaultLeftSplit + Self.borderWidth))
+            setStrip(leftEdgeBlack, CGRect(x: leftBand.minX, y: midY, width: defaultLeftSplit - leftBand.minX, height: midH))
+            setStrip(leftEdgeBorder, CGRect(x: defaultLeftSplit, y: midY, width: leftBorderX1 - defaultLeftSplit, height: midH))
+        } else {
+            leftEdgeBlack.frame = .zero
+            leftEdgeBorder.frame = .zero
+            var cursor = blMaxY
+            for (lo, hi) in leftIntervals {
+                if lo > cursor {
+                    let midYVal = (cursor + lo) / 2
+                    let splitX = openings
+                        .filter { $0.rect.minY <= midYVal && $0.rect.maxY >= midYVal && $0.rect.minX <= leftMaxX }
+                        .map(\.rect.minX)
+                        .min() ?? defaultLeftSplit
+                    let clampedSplit = max(leftBand.minX, min(leftBand.maxX, splitX))
+                    let borderX1 = min(leftBand.maxX, clampedSplit + Self.borderWidth)
+                    addDynamicLayer(to: leftDropClip, tracking: &leftDynamicLayers,
+                                    frame: CGRect(x: leftBand.minX, y: cursor, width: clampedSplit - leftBand.minX, height: lo - cursor),
+                                    color: NSColor.black.cgColor)
+                    addDynamicLayer(to: leftDropClip, tracking: &leftDynamicLayers,
+                                    frame: CGRect(x: clampedSplit, y: cursor, width: borderX1 - clampedSplit, height: lo - cursor),
+                                    color: Self.borderColor)
+                }
+                let tileRect = CGRect(x: leftBand.minX, y: lo, width: leftBand.width, height: hi - lo)
+                addSeamClip(band: tileRect,
+                            contents: Self.makeTileImage(tileRect: tileRect, frameArea: frameArea, openings: openings, scale: scale),
+                            scale: scale)
+                cursor = hi
+            }
+            if cursor < tlMinY {
+                let midYVal = (cursor + tlMinY) / 2
+                let splitX = openings
+                    .filter { $0.rect.minY <= midYVal && $0.rect.maxY >= midYVal && $0.rect.minX <= leftMaxX }
+                    .map(\.rect.minX)
+                    .min() ?? defaultLeftSplit
+                let clampedSplit = max(leftBand.minX, min(leftBand.maxX, splitX))
+                let borderX1 = min(leftBand.maxX, clampedSplit + Self.borderWidth)
+                addDynamicLayer(to: leftDropClip, tracking: &leftDynamicLayers,
+                                frame: CGRect(x: leftBand.minX, y: cursor, width: clampedSplit - leftBand.minX, height: tlMinY - cursor),
+                                color: NSColor.black.cgColor)
+                addDynamicLayer(to: leftDropClip, tracking: &leftDynamicLayers,
+                                frame: CGRect(x: clampedSplit, y: cursor, width: borderX1 - clampedSplit, height: tlMinY - cursor),
+                                color: Self.borderColor)
+            }
+        }
 
-        let bottomSplitY = max(bottomBand.minY, min(bottomBand.maxY, opening.minY))
-        setStrip(bottomEdgeBlack, CGRect(x: bottomBand.minX, y: bottomBand.minY, width: bottomBand.width, height: bottomSplitY - bottomBand.minY))
-        setStrip(bottomEdgeBorder, CGRect(x: bottomBand.minX, y: bottomSplitY, width: bottomBand.width, height: bottomBand.maxY - bottomSplitY))
+        // Right edge: detect uncovered horizontal seams reaching into [rightMinX, frameArea.maxX].
+        var rawRightIntervals: [(CGFloat, CGFloat)] = []
+        for (index, opening) in openings.enumerated() where opening.rect.maxX >= rightMinX {
+            for y in [opening.rect.minY, opening.rect.maxY] where y > blMaxY - ext && y < tlMinY + ext {
+                let deeplySpanned = openings.enumerated().contains { otherIndex, other in
+                    otherIndex != index
+                        && other.rect.minY <= y - other.radius
+                        && other.rect.maxY >= y + other.radius
+                        && other.rect.maxX >= frameArea.maxX - MenuBarBlackoutDecision.sideFrame - 0.1
+                }
+                if !deeplySpanned {
+                    let lo = max(blMaxY, floor(y - ext))
+                    let hi = min(tlMinY, ceil(y + ext))
+                    if hi > lo { rawRightIntervals.append((lo, hi)) }
+                }
+            }
+        }
+        let rightIntervals = Self.mergeIntervals(rawRightIntervals)
+        let defaultRightSplit = max(rightBand.minX, min(rightBand.maxX, frameArea.maxX - MenuBarBlackoutDecision.sideFrame))
+        if rightIntervals.isEmpty {
+            let rightBorderX0 = min(defaultRightSplit, max(rightBand.minX, defaultRightSplit - Self.borderWidth))
+            setStrip(rightEdgeBlack, CGRect(x: defaultRightSplit, y: midY, width: rightBand.maxX - defaultRightSplit, height: midH))
+            setStrip(rightEdgeBorder, CGRect(x: rightBorderX0, y: midY, width: defaultRightSplit - rightBorderX0, height: midH))
+        } else {
+            rightEdgeBlack.frame = .zero
+            rightEdgeBorder.frame = .zero
+            var cursor = blMaxY
+            for (lo, hi) in rightIntervals {
+                if lo > cursor {
+                    let midYVal = (cursor + lo) / 2
+                    let splitX = openings
+                        .filter { $0.rect.minY <= midYVal && $0.rect.maxY >= midYVal && $0.rect.maxX >= rightMinX }
+                        .map(\.rect.maxX)
+                        .max() ?? defaultRightSplit
+                    let clampedSplit = max(rightBand.minX, min(rightBand.maxX, splitX))
+                    let borderX0 = max(rightBand.minX, clampedSplit - Self.borderWidth)
+                    addDynamicLayer(to: rightDropClip, tracking: &rightDynamicLayers,
+                                    frame: CGRect(x: clampedSplit, y: cursor, width: rightBand.maxX - clampedSplit, height: lo - cursor),
+                                    color: NSColor.black.cgColor)
+                    addDynamicLayer(to: rightDropClip, tracking: &rightDynamicLayers,
+                                    frame: CGRect(x: borderX0, y: cursor, width: clampedSplit - borderX0, height: lo - cursor),
+                                    color: Self.borderColor)
+                }
+                let tileRect = CGRect(x: rightBand.minX, y: lo, width: rightBand.width, height: hi - lo)
+                addSeamClip(band: tileRect,
+                            contents: Self.makeTileImage(tileRect: tileRect, frameArea: frameArea, openings: openings, scale: scale),
+                            scale: scale)
+                cursor = hi
+            }
+            if cursor < tlMinY {
+                let midYVal = (cursor + tlMinY) / 2
+                let splitX = openings
+                    .filter { $0.rect.minY <= midYVal && $0.rect.maxY >= midYVal && $0.rect.maxX >= rightMinX }
+                    .map(\.rect.maxX)
+                    .max() ?? defaultRightSplit
+                let clampedSplit = max(rightBand.minX, min(rightBand.maxX, splitX))
+                let borderX0 = max(rightBand.minX, clampedSplit - Self.borderWidth)
+                addDynamicLayer(to: rightDropClip, tracking: &rightDynamicLayers,
+                                frame: CGRect(x: clampedSplit, y: cursor, width: rightBand.maxX - clampedSplit, height: tlMinY - cursor),
+                                color: NSColor.black.cgColor)
+                addDynamicLayer(to: rightDropClip, tracking: &rightDynamicLayers,
+                                frame: CGRect(x: borderX0, y: cursor, width: clampedSplit - borderX0, height: tlMinY - cursor),
+                                color: Self.borderColor)
+            }
+        }
+
+        // Interior 2D corner junctions and narrow straight gap strips (only
+        // created when interior corners or 1–4 pt gaps actually exist).
+        let interior = CGRect(x: leftMaxX, y: blMaxY, width: centerWidth, height: midH)
+        if !interior.isEmpty {
+            var rawInteriorJunctions: [CGRect] = []
+            for (index, opening) in openings.enumerated() {
+                let corners = [
+                    CGPoint(x: opening.rect.minX, y: opening.rect.minY),
+                    CGPoint(x: opening.rect.minX, y: opening.rect.maxY),
+                    CGPoint(x: opening.rect.maxX, y: opening.rect.minY),
+                    CGPoint(x: opening.rect.maxX, y: opening.rect.maxY)
+                ]
+                for pt in corners where pt.x > leftMaxX - 1 && pt.x < rightMinX + 1 && pt.y > blMaxY - 1 && pt.y < tlMinY + 1 {
+                    let deeplyCovered = openings.enumerated().contains { otherIndex, other in
+                        otherIndex != index
+                            && other.rect.minX <= pt.x - other.radius
+                            && other.rect.maxX >= pt.x + other.radius
+                            && other.rect.minY <= pt.y - other.radius
+                            && other.rect.maxY >= pt.y + other.radius
+                    }
+                    if !deeplyCovered {
+                        let rect = CGRect(x: floor(pt.x - ext), y: floor(pt.y - ext),
+                                          width: ceil(pt.x + ext) - floor(pt.x - ext),
+                                          height: ceil(pt.y + ext) - floor(pt.y - ext)).intersection(interior)
+                        if !rect.isNull && !rect.isEmpty {
+                            rawInteriorJunctions.append(rect)
+                        }
+                    }
+                }
+            }
+            let interiorJunctions = Self.mergeRects(rawInteriorJunctions)
+            for jRect in interiorJunctions {
+                addSeamClip(band: jRect,
+                            contents: Self.makeTileImage(tileRect: jRect, frameArea: frameArea, openings: openings, scale: scale),
+                            scale: scale)
+            }
+
+            // Detect >0.1 pt uncovered straight gap strips outside interior junctions.
+            let eps: CGFloat = 0.05
+            func dedup(_ values: [CGFloat], min minVal: CGFloat, max maxVal: CGFloat) -> [CGFloat] {
+                let sorted = values.map { Swift.min(maxVal, Swift.max(minVal, $0)) }.sorted()
+                var out: [CGFloat] = []
+                for v in sorted {
+                    if let last = out.last, v - last <= eps { continue }
+                    out.append(v)
+                }
+                if let last = out.last, abs(last - maxVal) > eps { out.append(maxVal) }
+                else if !out.isEmpty { out[out.count - 1] = maxVal }
+                return out
+            }
+            var rawXs: [CGFloat] = [interior.minX, interior.maxX]
+            var rawYs: [CGFloat] = [interior.minY, interior.maxY]
+            for o in openings {
+                rawXs.append(o.rect.minX); rawXs.append(o.rect.maxX)
+                rawYs.append(o.rect.minY); rawYs.append(o.rect.maxY)
+            }
+            for j in interiorJunctions {
+                rawXs.append(j.minX); rawXs.append(j.maxX)
+                rawYs.append(j.minY); rawYs.append(j.maxY)
+            }
+            let xs = dedup(rawXs, min: interior.minX, max: interior.maxX)
+            let ys = dedup(rawYs, min: interior.minY, max: interior.maxY)
+            var rawGapRects: [CGRect] = []
+            for iy in 0..<max(0, ys.count - 1) {
+                let h = ys[iy + 1] - ys[iy]
+                guard h > 0.1 else { continue }
+                let my = (ys[iy] + ys[iy + 1]) / 2
+                for ix in 0..<max(0, xs.count - 1) {
+                    let w = xs[ix + 1] - xs[ix]
+                    guard w > 0.1 else { continue }
+                    let mx = (xs[ix] + xs[ix + 1]) / 2
+                    let coveredByOpening = openings.contains { $0.rect.minX <= mx && $0.rect.maxX >= mx && $0.rect.minY <= my && $0.rect.maxY >= my }
+                    let coveredByJunction = interiorJunctions.contains { $0.minX <= mx && $0.maxX >= mx && $0.minY <= my && $0.maxY >= my }
+                    if !coveredByOpening && !coveredByJunction {
+                        rawGapRects.append(CGRect(x: xs[ix], y: ys[iy], width: w, height: h))
+                    }
+                }
+            }
+            for gRect in Self.mergeRects(rawGapRects) {
+                let band = gRect.insetBy(dx: -Self.borderWidth, dy: -Self.borderWidth).intersection(interior)
+                if !band.isNull && !band.isEmpty {
+                    addSeamClip(band: band,
+                                contents: Self.makeTileImage(tileRect: band, frameArea: frameArea, openings: openings, scale: scale),
+                                scale: scale)
+                }
+            }
+        }
     }
 
     /// Where a timing curve is at `x` of the way through, as CAMediaTimingFunction would put it.
@@ -2439,7 +3554,8 @@ private final class MenuBarBlackoutFrameView: NSView {
         wipeDrop = targetDrop
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for item in [barBody, leftFlare, rightFlare, leftDropClip, rightDropClip, topDropClip, bottomDropClip] {
+        for item in [barBody, leftFlare, rightFlare, leftDropClip, rightDropClip, topDropClip, bottomDropClip]
+            + seamStrips.map(\.strip.clip) {
             item.removeAnimation(forKey: "wipe")
         }
         applyVisualState(width: targetWidth, drop: targetDrop, settle: revealed ? 0 : 1)
@@ -2569,53 +3685,80 @@ private final class MenuBarBlackoutFrameView: NSView {
             rightFlare.add(rightX, forKey: "wipe")
         }
 
-        for (clip, band) in [(leftDropClip, leftBand), (rightDropClip, rightBand),
-                             (topDropClip, topBand), (bottomDropClip, bottomBand)] {
+        let dropTargets = [(leftStrip, leftBand), (rightStrip, rightBand),
+                           (topStrip, topBand), (bottomStrip, bottomBand)] + seamStrips
+        for (strip, band) in dropTargets {
             let rects = frames.map { Self.clippedBandRect(band, by: dropRect(width: $0.width, drop: $0.drop)) }
             guard let lastNonEmpty = rects.lastIndex(where: { !$0.isEmpty }) else { continue }
             let endIndex = revealed ? count : min(count, lastNonEmpty + 1)
             let slice = Array(rects[0...endIndex])
             let clipDuration = total * Double(endIndex) / Double(count)
-            let position = makeKeyframe("position", slice.map { NSValue(point: $0.origin) }, duration: clipDuration)
+            let winOrigin = strip.windowOriginInScreenLocal
+            let position = makeKeyframe(
+                "position",
+                slice.map { NSValue(point: CGPoint(x: $0.minX - winOrigin.x, y: $0.minY - winOrigin.y)) },
+                duration: clipDuration
+            )
             let clipBounds = makeKeyframe("bounds", slice.map { NSValue(rect: $0) }, duration: clipDuration)
             let dropAnimation = CAAnimationGroup()
             dropAnimation.animations = [position, clipBounds]
             dropAnimation.duration = clipDuration
             dropAnimation.preferredFrameRateRange = frameRateRange
-            clip.add(dropAnimation, forKey: "wipe")
+            strip.clip.add(dropAnimation, forKey: "wipe")
         }
 
         CATransaction.commit()
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    /// In this view's coordinates (origin at the bottom left).
-    func update(menuBar: CGRect, window: CGRect, opening: CGRect, radius: CGFloat) {
+    /// Everything in screen-local coordinates (origin at the bottom left).
+    func update(
+        screenOrigin: CGPoint,
+        screenSize: CGSize,
+        menuBar: CGRect,
+        window: CGRect,
+        openings: [MenuBarBlackoutOpening],
+        notch: CGRect?,
+        isOverlayShown: Bool,
+        restoreToEveryDesktop: (NSWindow) -> Void
+    ) {
         let scale = currentBackingScale
-        guard [menuBar, window, opening] != geometry || radius != self.radius || scale != renderedScale else { return }
-        geometry = [menuBar, window, opening]
-        self.radius = radius
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        // The bar shows only over the menu bar, where it's solid black.
-        Self.setClip(barClip, to: menuBar)
-        ensureFlareImages(scale: scale)
-        rebuildFrameLayers(menuBar: menuBar, window: window, opening: opening, radius: radius, scale: scale)
-        applyVisualState(width: wipeWidth, drop: wipeDrop, settle: isRevealed ? 0 : 1)
-        CATransaction.commit()
-    }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if barBody.animation(forKey: "wipe") == nil {
-            wipeWidth = wipeWidth(revealed: isRevealed)
-            wipeDrop = isRevealed ? 1 : 0
+        let originChanged = screenOrigin != self.screenOrigin
+        let sizeChanged = screenSize != self.screenSize
+        let geometryChanged = originChanged || sizeChanged || menuBar != menuBarRect
+            || window != windowRect || openings != self.openings || scale != renderedScale
+            || notch != self.notch
+        self.screenOrigin = screenOrigin
+        self.screenSize = screenSize
+        if geometryChanged {
+            self.notch = notch
+            menuBarRect = menuBar
+            windowRect = window
+            self.openings = openings
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ensureFlareImages(scale: scale)
+            rebuildFrameLayers(menuBar: menuBar, window: window, openings: openings, scale: scale)
+            configureBaseStripWindows(menuBar: menuBar)
+            if barBody.animation(forKey: "wipe") == nil {
+                wipeWidth = wipeWidth(revealed: isRevealed)
+                wipeDrop = isRevealed ? 1 : 0
+            }
             applyVisualState(width: wipeWidth, drop: wipeDrop, settle: isRevealed ? 0 : 1)
+            CATransaction.commit()
         }
-        CATransaction.commit()
+        if isOverlayShown {
+            for strip in allStrips {
+                if strip.hasNonEmptyFrame {
+                    strip.stripView.alphaValue = 1
+                    if !strip.panel.isVisible {
+                        restoreToEveryDesktop(strip.panel)
+                        strip.panel.orderFrontRegardless()
+                    }
+                } else {
+                    strip.panel.orderOut(nil)
+                }
+            }
+        }
     }
 
     private static func roundedRect(_ rect: CGRect, radius: CGFloat) -> CGPath {

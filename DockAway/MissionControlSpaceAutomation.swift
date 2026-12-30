@@ -115,9 +115,20 @@ enum MissionControlSpaceAutomation {
 
     // MARK: - Automated Operations (Run Off Main Thread)
 
+    nonisolated static func preferredCreateExitSpaceID(
+        createdSpaceID: UInt64,
+        fallbackSpaceID: UInt64,
+        switchToCreated: Bool
+    ) -> UInt64 {
+        (switchToCreated && createdSpaceID != 0) ? createdSpaceID : fallbackSpaceID
+    }
+
     /// Creates a new regular desktop on `displayID` via Mission Control's
     /// `mc.spaces.add` button and returns its newly assigned Space ID (or `0`).
-    nonisolated static func createDesktop(on displayID: CGDirectDisplayID) -> UInt64 {
+    nonisolated static func createDesktop(
+        on displayID: CGDirectDisplayID,
+        switchToCreated: Bool = true
+    ) -> UInt64 {
         guard CGDisplayIsActive(displayID) != 0,
               AccessibilityTrust.isTrustedForAllApplications(),
               let before = displaySnapshot(for: displayID),
@@ -127,12 +138,18 @@ enum MissionControlSpaceAutomation {
         let displayBounds = CGDisplayBounds(displayID)
         let savedPointer = CGEvent(source: nil)?.location
         let wasAlreadyOpen = isMissionControlOpen()
+        var createdSpaceID: UInt64 = 0
 
         guard openMissionControlIfNeeded(targetDisplayBounds: displayBounds) else { return 0 }
         defer {
             if let savedPointer { CGWarpMouseCursorPosition(savedPointer) }
             if !wasAlreadyOpen {
-                let exitSpaceID = displaySnapshot(for: displayID)?.currentSpaceID ?? before.currentSpaceID
+                let fallbackSpaceID = displaySnapshot(for: displayID)?.currentSpaceID ?? before.currentSpaceID
+                let exitSpaceID = preferredCreateExitSpaceID(
+                    createdSpaceID: createdSpaceID,
+                    fallbackSpaceID: fallbackSpaceID,
+                    switchToCreated: switchToCreated
+                )
                 closeMissionControl(displayID: displayID, preferredExitSpaceID: exitSpaceID)
             }
         }
@@ -149,6 +166,23 @@ enum MissionControlSpaceAutomation {
             usleep(40_000)
             if let after = displaySnapshot(for: displayID),
                let created = after.regularDesktopIDs.first(where: { !beforeIDs.contains($0) }) {
+                createdSpaceID = created
+                if switchToCreated {
+                    for _ in 0..<15 {
+                        if let latest = displaySnapshot(for: displayID),
+                           let refreshedDisplay = missionControlDisplayElement(for: displayBounds),
+                           let list = findElement(in: refreshedDisplay, identifier: "mc.spaces.list"),
+                           let buttons = axAttribute(list, kAXChildrenAttribute) as? [AXUIElement],
+                           spaceButtonIndex(
+                               for: created,
+                               in: latest.orderedSpaceIDs,
+                               buttonCount: buttons.count
+                           ) != nil {
+                            break
+                        }
+                        usleep(30_000)
+                    }
+                }
                 return created
             }
         }

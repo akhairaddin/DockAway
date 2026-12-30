@@ -10,11 +10,410 @@ struct DesktopChangeDestination: Equatable {
     let isFullscreen: Bool
 }
 
+enum DesktopChangeDirection: Equatable {
+    case none
+    case backward
+    case forward
+
+    var sign: CGFloat {
+        switch self {
+        case .forward: 1
+        case .backward: -1
+        case .none: 0
+        }
+    }
+
+    static func between(previous: UInt64?, current: UInt64, in order: [UInt64]) -> DesktopChangeDirection {
+        guard let previous, previous != current,
+              let oldIndex = order.firstIndex(of: previous),
+              let newIndex = order.firstIndex(of: current) else { return .none }
+        return newIndex > oldIndex ? .forward : .backward
+    }
+}
+
+struct DesktopTitleParts: Equatable {
+    let prefix: String
+    let number: Int
+    let suffix: String
+
+    static func parse(_ title: String) -> DesktopTitleParts? {
+        guard title.hasPrefix("Desktop ") else { return nil }
+        let afterPrefix = title.dropFirst("Desktop ".count)
+        guard let ofRange = afterPrefix.range(of: " of ") else { return nil }
+        let numberPart = afterPrefix[..<ofRange.lowerBound]
+        let totalPart = afterPrefix[ofRange.upperBound...]
+        guard !numberPart.isEmpty, !totalPart.isEmpty,
+              numberPart.allSatisfy(\.isASCII), numberPart.allSatisfy(\.isNumber),
+              totalPart.allSatisfy(\.isASCII), totalPart.allSatisfy(\.isNumber),
+              let number = Int(numberPart), number > 0,
+              let total = Int(totalPart), total > 0 else {
+            return nil
+        }
+        return DesktopTitleParts(prefix: "Desktop", number: number, suffix: "of \(total)")
+    }
+}
+
+/// Crisp Slot horizontal number carousel for `"Desktop N of M"` titles.
+/// Keeps `"Desktop"` and `"of M"` stationary while only the desktop number
+/// slides horizontally inside a masked slot driven by the tooltip's single
+/// `DisplayLinkDriver`.
+@MainActor
+final class DesktopCarouselTitleView: NSView {
+    static let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+    private static let slideStiffness: CGFloat = 220
+    private static let slideDamping: CGFloat = 24
+    private static let bumpStiffness: CGFloat = 280
+    private static let bumpDamping: CGFloat = 18
+    private static let bumpVelocity: CGFloat = 2.4
+
+    private let rowStack = NSStackView()
+    private let prefixLabel = NSTextField(labelWithString: "Desktop")
+    private let slotView = NSView()
+    private let outgoingLabel = NSTextField(labelWithString: "")
+    private let currentLabel = NSTextField(labelWithString: "1")
+    private let suffixLabel = NSTextField(labelWithString: "of 1")
+    private let slotWidthConstraint: NSLayoutConstraint
+    private let slotHeightConstraint: NSLayoutConstraint
+
+    private var digitSpring = SpringScalar(value: 0, stiffness: slideStiffness, damping: slideDamping)
+    private var delayRemaining: TimeInterval = 0
+    private var outgoingDirectionSign: CGFloat = 0
+    private var outgoingWidth: CGFloat = 17
+    private var edgeMaskLayer: CAGradientLayer?
+
+    private(set) var currentNumber: Int = 1
+    var renderedTitle: String {
+        "\(prefixLabel.stringValue) \(currentLabel.stringValue) \(suffixLabel.stringValue)"
+    }
+    var currentDigitOffsetX: CGFloat { currentLabel.frame.minX }
+    var isSettled: Bool { delayRemaining <= 0 && digitSpring.isScaleSettled }
+
+    override init(frame frameRect: NSRect) {
+        let initialWidth = Self.slotWidth(for: 1)
+        let initialHeight = ceil(prefixLabel.fittingSize.height)
+        slotWidthConstraint = slotView.widthAnchor.constraint(equalToConstant: initialWidth)
+        slotHeightConstraint = slotView.heightAnchor.constraint(equalToConstant: initialHeight)
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        for label in [prefixLabel, suffixLabel, outgoingLabel, currentLabel] {
+            label.font = Self.titleFont
+            label.textColor = .labelColor
+            label.maximumNumberOfLines = 1
+            label.setAccessibilityElement(false)
+        }
+        prefixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        suffixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        outgoingLabel.alignment = .center
+        currentLabel.alignment = .center
+        outgoingLabel.isHidden = true
+
+        slotView.translatesAutoresizingMaskIntoConstraints = false
+        slotView.clipsToBounds = true
+        slotView.addSubview(outgoingLabel)
+        slotView.addSubview(currentLabel)
+        let exactHeight = ceil(prefixLabel.fittingSize.height)
+        slotHeightConstraint.constant = exactHeight
+        NSLayoutConstraint.activate([slotWidthConstraint, slotHeightConstraint])
+
+        // `NSTextField` adds horizontal cell padding (larger on centered digit
+        // labels), so slotWidth uses +8 pt (17/25 pt) and custom spacing matches
+        // native `"Desktop 1 of 2"` inter-word gaps to 0.0 pt.
+        rowStack.orientation = .horizontal
+        rowStack.alignment = .centerY
+        rowStack.spacing = 0
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        rowStack.addArrangedSubview(prefixLabel)
+        rowStack.addArrangedSubview(slotView)
+        rowStack.addArrangedSubview(suffixLabel)
+        rowStack.setCustomSpacing(-1.5, after: prefixLabel)
+        rowStack.setCustomSpacing(-1.0, after: slotView)
+        addSubview(rowStack)
+        NSLayoutConstraint.activate([
+            rowStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rowStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rowStack.topAnchor.constraint(equalTo: topAnchor),
+            rowStack.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        snapToRest()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func isAccessibilityElement() -> Bool { !isHidden }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? { renderedTitle }
+    override func accessibilityValue() -> Any? { renderedTitle }
+
+    override func layout() {
+        super.layout()
+        if isSettled {
+            let bounds = slotView.bounds
+            if bounds.width > 0, bounds.height > 0 {
+                currentLabel.frame = bounds
+            }
+        }
+    }
+
+    private static func slotWidth(for number: Int) -> CGFloat {
+        let text = String(number) as NSString
+        return ceil(text.size(withAttributes: [.font: titleFont]).width) + 8
+    }
+
+    private func updateLabels(prefix: String, suffix: String, animateSuffixChange: Bool) {
+        if prefixLabel.stringValue != prefix {
+            prefixLabel.stringValue = prefix
+        }
+        if suffixLabel.stringValue != suffix {
+            if animateSuffixChange {
+                suffixLabel.wantsLayer = true
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.16
+                suffixLabel.layer?.add(fade, forKey: "desktopTotalChange")
+            }
+            suffixLabel.stringValue = suffix
+        }
+    }
+
+    func setStatic(_ parts: DesktopTitleParts, animateSuffixChange: Bool) {
+        updateLabels(prefix: parts.prefix, suffix: parts.suffix, animateSuffixChange: animateSuffixChange)
+        currentNumber = parts.number
+        currentLabel.stringValue = "\(parts.number)"
+        slotWidthConstraint.constant = Self.slotWidth(for: parts.number)
+        snapToRest()
+    }
+
+    func animateTransition(from oldNumber: Int,
+                           to parts: DesktopTitleParts,
+                           direction: DesktopChangeDirection,
+                           animateSuffixChange: Bool,
+                           delay: TimeInterval = 0) {
+        updateLabels(prefix: parts.prefix, suffix: parts.suffix, animateSuffixChange: animateSuffixChange)
+        outgoingWidth = Self.slotWidth(for: oldNumber)
+        slotWidthConstraint.constant = Self.slotWidth(for: parts.number)
+        outgoingLabel.stringValue = "\(oldNumber)"
+        outgoingLabel.isHidden = false
+        currentNumber = parts.number
+        currentLabel.stringValue = "\(parts.number)"
+
+        let carriedVelocity: CGFloat = (outgoingDirectionSign == direction.sign)
+            ? digitSpring.velocity * 0.35
+            : 0
+        digitSpring = SpringScalar(
+            value: direction.sign,
+            target: 0,
+            velocity: carriedVelocity,
+            stiffness: Self.slideStiffness,
+            damping: Self.slideDamping
+        )
+        outgoingDirectionSign = direction.sign
+        delayRemaining = delay
+        applyDigitLayout(maskActive: true)
+    }
+
+    func applyBoundaryBump(direction: DesktopChangeDirection) {
+        guard direction != .none, !isHidden else { return }
+        outgoingLabel.isHidden = true
+        outgoingDirectionSign = 0
+        delayRemaining = 0
+        digitSpring.stiffness = Self.bumpStiffness
+        digitSpring.damping = Self.bumpDamping
+        digitSpring.target = 0
+        digitSpring.velocity = min(max(digitSpring.velocity - direction.sign * Self.bumpVelocity, -3.2), 3.2)
+        applyDigitLayout(maskActive: true)
+    }
+
+    func stepAnimation(dt: CFTimeInterval) {
+        guard !isSettled else { return }
+        if delayRemaining > 0 {
+            delayRemaining = max(0, delayRemaining - dt)
+            applyDigitLayout(maskActive: true)
+            return
+        }
+        digitSpring.step(dt: dt)
+        if digitSpring.isScaleSettled {
+            snapToRest()
+        } else {
+            applyDigitLayout(maskActive: true)
+        }
+    }
+
+    func snapToRest() {
+        delayRemaining = 0
+        outgoingDirectionSign = 0
+        digitSpring = SpringScalar(value: 0, stiffness: Self.slideStiffness, damping: Self.slideDamping)
+        outgoingLabel.isHidden = true
+        // Clear mask at rest so "Desktop", the digit, and "of M" share
+        // identical native Liquid Glass vibrancy.
+        slotView.layer?.mask = nil
+        currentLabel.alphaValue = 1
+        let slotW = slotWidthConstraint.constant
+        let slotH = slotHeightConstraint.constant
+        currentLabel.frame = NSRect(x: 0, y: 0, width: slotW, height: slotH)
+    }
+
+    private func applyDigitLayout(maskActive: Bool) {
+        let slotW = slotWidthConstraint.constant
+        let slotH = slotHeightConstraint.constant
+        let stride = max(slotW, outgoingWidth)
+        let scale = max(window?.backingScaleFactor ?? 2, 1)
+        func pixel(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if maskActive {
+            slotView.wantsLayer = true
+            let mask: CAGradientLayer
+            if let existing = edgeMaskLayer {
+                mask = existing
+            } else {
+                mask = CAGradientLayer()
+                mask.startPoint = CGPoint(x: 0, y: 0.5)
+                mask.endPoint = CGPoint(x: 1, y: 0.5)
+                mask.colors = [
+                    NSColor.clear.cgColor,
+                    NSColor.black.cgColor,
+                    NSColor.black.cgColor,
+                    NSColor.clear.cgColor
+                ]
+                mask.locations = [0.0, 0.20, 0.80, 1.0]
+                edgeMaskLayer = mask
+            }
+            mask.frame = NSRect(x: 0, y: 0, width: slotW, height: slotH)
+            if slotView.layer?.mask !== mask {
+                slotView.layer?.mask = mask
+            }
+        } else {
+            slotView.layer?.mask = nil
+        }
+
+        let offset = digitSpring.value
+        currentLabel.frame = NSRect(x: pixel(offset * stride), y: 0, width: slotW, height: slotH)
+        if outgoingDirectionSign != 0, !outgoingLabel.isHidden {
+            currentLabel.alphaValue = max(0, min(1, 1 - abs(offset) * 1.15))
+            let outNorm = offset - outgoingDirectionSign
+            let outBaseX = (slotW - outgoingWidth) / 2
+            outgoingLabel.frame = NSRect(x: pixel(outBaseX + outNorm * stride), y: 0, width: outgoingWidth, height: slotH)
+            outgoingLabel.alphaValue = max(0, min(1, 1 - abs(outNorm) * 1.15))
+        } else {
+            currentLabel.alphaValue = max(0.65, min(1, 1 - abs(offset) * 0.85))
+        }
+        CATransaction.commit()
+    }
+}
+
 enum DesktopSwipePreview {
+    struct TrackpadSwipeConfiguration: Equatable {
+        let threeFingerHorizontalEnabled: Bool
+        let fourFingerHorizontalEnabled: Bool
+        let threeFingerDragEnabled: Bool
+        let naturalScrolling: Bool
+
+        static func current() -> TrackpadSwipeConfiguration {
+            func intPref(_ key: String, domain: CFString) -> Int? {
+                guard let value = CFPreferencesCopyAppValue(key as CFString, domain) as? NSNumber else {
+                    return nil
+                }
+                return value.intValue
+            }
+            func boolPref(_ key: String, domain: CFString) -> Bool? {
+                guard let value = CFPreferencesCopyAppValue(key as CFString, domain) as? NSNumber else {
+                    return nil
+                }
+                return value.boolValue
+            }
+            let builtIn = "com.apple.AppleMultitouchTrackpad" as CFString
+            let bluetooth = "com.apple.driver.AppleBluetoothMultitouch.trackpad" as CFString
+            let global = kCFPreferencesAnyApplication
+            let threeFingerDragEnabled =
+                boolPref("TrackpadThreeFingerDrag", domain: builtIn) == true
+                || boolPref("TrackpadThreeFingerDrag", domain: bluetooth) == true
+            let threeFingerHorizontalEnabled =
+                intPref("TrackpadThreeFingerHorizSwipeGesture", domain: builtIn) == 2
+                || intPref("TrackpadThreeFingerHorizSwipeGesture", domain: bluetooth) == 2
+                || intPref("com.apple.trackpad.threeFingerHorizSwipeGesture", domain: global) == 2
+            let fourFingerHorizontalEnabled =
+                intPref("TrackpadFourFingerHorizSwipeGesture", domain: builtIn) == 2
+                || intPref("TrackpadFourFingerHorizSwipeGesture", domain: bluetooth) == 2
+                || intPref("com.apple.trackpad.fourFingerHorizSwipeGesture", domain: global) == 2
+            let naturalScrolling = boolPref("com.apple.swipescrolldirection", domain: global) ?? true
+            return TrackpadSwipeConfiguration(
+                threeFingerHorizontalEnabled: threeFingerHorizontalEnabled,
+                fourFingerHorizontalEnabled: fourFingerHorizontalEnabled,
+                threeFingerDragEnabled: threeFingerDragEnabled,
+                naturalScrolling: naturalScrolling
+            )
+        }
+
+        func allowsHorizontalSpaceSwipe(fingerCount: Int) -> Bool {
+            switch fingerCount {
+            case 3:
+                return threeFingerHorizontalEnabled && !threeFingerDragEnabled
+            case 4:
+                return fourFingerHorizontalEnabled
+            default:
+                return false
+            }
+        }
+
+        func movesForward(movingFingersLeft: Bool) -> Bool {
+            naturalScrolling ? movingFingersLeft : !movingFingersLeft
+        }
+    }
+
+    enum DockSwipeSignal: Equatable {
+        case began
+        case horizontal(forward: Bool, ended: Bool)
+        case ended
+    }
+
+    static let dockSwipeEventType: UInt32 = 30
+    static let dockSwipeProgressThreshold: Double = 0.02
+
     static func adjacentSpace(in order: [UInt64], from current: UInt64, forward: Bool) -> UInt64? {
         guard let index = order.firstIndex(of: current) else { return nil }
         let next = index + (forward ? 1 : -1)
         return order.indices.contains(next) ? order[next] : nil
+    }
+
+    static func isBoundarySwipe(in order: [UInt64], from current: UInt64, forward: Bool) -> Bool {
+        order.contains(current) && adjacentSpace(in: order, from: current, forward: forward) == nil
+    }
+
+    static func isAtAnyBoundary(in order: [UInt64], current: UInt64) -> Bool {
+        isBoundarySwipe(in: order, from: current, forward: false)
+            || isBoundarySwipe(in: order, from: current, forward: true)
+    }
+
+    static func dockSwipeSignal(
+        eventTypeRaw: UInt32,
+        userData: Int64,
+        subtype: Int64,
+        motion: Int64,
+        progress: Double,
+        phase: Int64,
+        ignoredEventTag: Int64
+    ) -> DockSwipeSignal? {
+        guard eventTypeRaw == dockSwipeEventType,
+              userData != ignoredEventTag,
+              subtype == 23,
+              motion == 1 else { return nil }
+        switch phase {
+        case 1:
+            return .began
+        case 2:
+            guard abs(progress) >= dockSwipeProgressThreshold else { return nil }
+            return .horizontal(forward: progress < 0, ended: false)
+        case 4:
+            guard abs(progress) >= dockSwipeProgressThreshold else { return .ended }
+            return .horizontal(forward: progress < 0, ended: true)
+        case 8:
+            return .ended
+        default:
+            return nil
+        }
     }
 }
 
@@ -76,10 +475,199 @@ private final class DesktopPillMaterialView: NSVisualEffectView {
     }
 }
 
+@available(macOS 26.0, *)
+@MainActor
+private final class DesktopPillRimOverlayView: NSView {
+    private let rimMaskLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.borderWidth = 0.75
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(DesktopPillGlassSurfaceView.rimAlpha).cgColor
+        // Taper the specular rim down to 15% of its 25% stroke (~3.8% white)
+        // on the top and bottom lips while preserving the full curved end highlights.
+        rimMaskLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        rimMaskLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        rimMaskLayer.locations = [0.0, 0.24, 0.76, 1.0]
+        rimMaskLayer.colors = [
+            NSColor.white.withAlphaComponent(0.15).cgColor,
+            NSColor.white.cgColor,
+            NSColor.white.cgColor,
+            NSColor.white.withAlphaComponent(0.15).cgColor
+        ]
+        layer?.mask = rimMaskLayer
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rimMaskLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func setCornerRadius(_ radius: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = radius
+        rimMaskLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+private final class DesktopPillEdgeDampenerView: NSView {
+    private let gradientLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        gradientLayer.locations = [0.0, 0.14, 0.86, 1.0]
+        layer?.addSublayer(gradientLayer)
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    func setCornerRadius(_ radius: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = radius
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    private func updateColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let lipAlpha: CGFloat = isDark ? 0.24 : 0.06
+        let edge = NSColor.black.withAlphaComponent(lipAlpha).cgColor
+        let clear = NSColor.black.withAlphaComponent(0.0).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.colors = [edge, clear, clear, edge]
+        CATransaction.commit()
+    }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+private final class DesktopPillGlassSurfaceView: NSView {
+    static let glassVariant = 11
+    static let glassAlpha: CGFloat = 0.44
+    static let rimAlpha: CGFloat = 0.25
+
+    private var currentCornerRadius: CGFloat
+    let glassView: NSGlassEffectView
+    private let dampenerView: DesktopPillEdgeDampenerView
+    let rimView: DesktopPillRimOverlayView
+
+    var cornerRadius: CGFloat {
+        get { currentCornerRadius }
+        set {
+            currentCornerRadius = newValue
+            updateGlassGeometry()
+        }
+    }
+
+    init(frame frameRect: NSRect, content: NSView, cornerRadius: CGFloat) {
+        self.currentCornerRadius = cornerRadius
+        let localBounds = NSRect(origin: .zero, size: frameRect.size)
+
+        let glass = NSGlassEffectView(frame: localBounds)
+        glass.autoresizingMask = [.width, .height]
+        glass.wantsLayer = true
+        glass.style = .clear
+        if #available(macOS 27.0, *) {
+            glass.effectIsInteractive = false
+        }
+        if glass.responds(to: NSSelectorFromString("set_variant:")) {
+            glass.setValue(Self.glassVariant, forKey: "_variant")
+        }
+        if glass.responds(to: NSSelectorFromString("set_subduedState:")) {
+            glass.setValue(2, forKey: "_subduedState")
+        }
+        glass.cornerRadius = cornerRadius
+        glass.contentView = nil
+        glass.alphaValue = Self.glassAlpha
+        self.glassView = glass
+
+        let dampener = DesktopPillEdgeDampenerView(frame: localBounds)
+        dampener.autoresizingMask = [.width, .height]
+        self.dampenerView = dampener
+
+        let rim = DesktopPillRimOverlayView(frame: localBounds)
+        rim.autoresizingMask = [.width, .height]
+        self.rimView = rim
+
+        super.init(frame: frameRect)
+        wantsLayer = true
+        appearance = nil
+        content.frame = localBounds
+        content.autoresizingMask = [.width, .height]
+        content.alphaValue = 1.0
+        addSubview(glass)
+        addSubview(dampener)
+        addSubview(content)
+        addSubview(rim)
+        updateGlassGeometry()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        updateGlassGeometry()
+    }
+
+    private func updateGlassGeometry() {
+        let b = bounds
+        let clampedRadius = b.width > 0 && b.height > 0
+            ? min(currentCornerRadius, min(b.width, b.height) / 2)
+            : max(0, currentCornerRadius)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glassView.frame = b
+        glassView.cornerRadius = clampedRadius
+        dampenerView.frame = b
+        dampenerView.setCornerRadius(clampedRadius)
+        rimView.frame = b
+        rimView.setCornerRadius(clampedRadius)
+        CATransaction.commit()
+    }
+}
+
 @MainActor
 private final class DesktopTooltipAnchorPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 /// An app with a window on the desktop the pill shows.
@@ -109,6 +697,7 @@ private final class DesktopChangeAppIconButton: NSButton {
     let processIdentifier: pid_t
     /// How much a hovered icon grows, about its center.
     private static let hoverScale: CGFloat = 1.18
+    private(set) var fadeScale: CGFloat = 1
     var isHovered = false {
         didSet {
             guard isHovered != oldValue else { return }
@@ -203,19 +792,35 @@ private final class DesktopChangeAppIconButton: NSButton {
         applyScale(animated: false)
     }
 
+    func setFadeScale(_ scale: CGFloat) {
+        fadeScale = scale
+        applyScale(animated: false)
+    }
+
     private func applyScale(animated: Bool) {
         guard let layer, bounds.width > 0 else { return }
-        let scale = isHovered ? Self.hoverScale : 1
-        // A layer scales about its anchor point; this keeps the icon centered.
-        let offsetX = bounds.midX - layer.anchorPoint.x * bounds.width
-        let offsetY = bounds.midY - layer.anchorPoint.y * bounds.height
-        let target = CATransform3DConcat(
-            CATransform3DConcat(CATransform3DMakeTranslation(-offsetX, -offsetY, 0),
-                                CATransform3DMakeScale(scale, scale, 1)),
-            CATransform3DMakeTranslation(offsetX, offsetY, 0))
+        let scale = fadeScale * (isHovered ? Self.hoverScale : 1)
+        let target: CATransform3D
+        if abs(scale - 1) < 0.0005 {
+            target = CATransform3DIdentity
+        } else {
+            // A layer scales about its anchor point; this keeps the icon centered.
+            let offsetX = bounds.midX - layer.anchorPoint.x * bounds.width
+            let offsetY = bounds.midY - layer.anchorPoint.y * bounds.height
+            target = CATransform3DConcat(
+                CATransform3DConcat(CATransform3DMakeTranslation(-offsetX, -offsetY, 0),
+                                    CATransform3DMakeScale(scale, scale, 1)),
+                CATransform3DMakeTranslation(offsetX, offsetY, 0))
+        }
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = target
+            CATransaction.commit()
+            return
+        }
         let current = layer.presentation()?.transform ?? layer.transform
         layer.transform = target
-        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let grow = CABasicAnimation(keyPath: "transform")
         grow.fromValue = NSValue(caTransform3D: current)
         grow.toValue = NSValue(caTransform3D: target)
@@ -356,10 +961,141 @@ private final class DesktopChangeCloseTargetView: NSView {
     }
 }
 
+/// Hosts the Desktop Change Pill (and its drag/close helpers) in a private
+/// SkyLight overlay Space at absolute level 400 so it composites above notch
+/// utilities such as Droppy, which live in their own level-400 overlay Space
+/// above all normal user Spaces regardless of `NSWindow.Level`.
+private final class DesktopOverlaySpace {
+    private static let absoluteLevel: Int32 = 400
+
+    private typealias MainConnectionFn = @convention(c) () -> Int32
+    private typealias SpaceCreateFn = @convention(c) (Int32, Int32, CFDictionary?) -> UInt64
+    private typealias SpaceDestroyFn = @convention(c) (Int32, UInt64) -> Int32
+    private typealias SpaceSetAbsoluteLevelFn = @convention(c) (Int32, UInt64, Int32) -> Int32
+    private typealias ShowSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+    private typealias HideSpacesFn = @convention(c) (Int32, CFArray) -> Int32
+    private typealias AddWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Void
+    private typealias RemoveWindowsFn = @convention(c) (Int32, CFArray, CFArray) -> Void
+
+    private struct Symbols {
+        let mainConnection: MainConnectionFn
+        let spaceCreate: SpaceCreateFn
+        let spaceDestroy: SpaceDestroyFn
+        let spaceSetAbsoluteLevel: SpaceSetAbsoluteLevelFn
+        let showSpaces: ShowSpacesFn
+        let hideSpaces: HideSpacesFn
+        let addWindows: AddWindowsFn
+        let removeWindows: RemoveWindowsFn
+    }
+
+    private static let symbols: Symbols? = {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let mainConn = dlsym(handle, "SLSMainConnectionID"),
+              let create = dlsym(handle, "SLSSpaceCreate"),
+              let destroy = dlsym(handle, "SLSSpaceDestroy"),
+              let setLevel = dlsym(handle, "SLSSpaceSetAbsoluteLevel"),
+              let show = dlsym(handle, "SLSShowSpaces"),
+              let hide = dlsym(handle, "SLSHideSpaces"),
+              let add = dlsym(handle, "SLSAddWindowsToSpaces"),
+              let remove = dlsym(handle, "SLSRemoveWindowsFromSpaces") else {
+            return nil
+        }
+        return Symbols(
+            mainConnection: unsafeBitCast(mainConn, to: MainConnectionFn.self),
+            spaceCreate: unsafeBitCast(create, to: SpaceCreateFn.self),
+            spaceDestroy: unsafeBitCast(destroy, to: SpaceDestroyFn.self),
+            spaceSetAbsoluteLevel: unsafeBitCast(setLevel, to: SpaceSetAbsoluteLevelFn.self),
+            showSpaces: unsafeBitCast(show, to: ShowSpacesFn.self),
+            hideSpaces: unsafeBitCast(hide, to: HideSpacesFn.self),
+            addWindows: unsafeBitCast(add, to: AddWindowsFn.self),
+            removeWindows: unsafeBitCast(remove, to: RemoveWindowsFn.self)
+        )
+    }()
+
+    private(set) var spaceID: UInt64 = 0
+    private var attachedWindowNumbers: Set<Int> = []
+
+    deinit {
+        destroy()
+    }
+
+    func attach(windowNumber: Int) {
+        guard windowNumber > 0, let symbols = Self.symbols else { return }
+        let connection = symbols.mainConnection()
+        if spaceID == 0 {
+            let created = symbols.spaceCreate(connection, 1, nil)
+            guard created != 0 else { return }
+            _ = symbols.spaceSetAbsoluteLevel(connection, created, Self.absoluteLevel)
+            _ = symbols.showSpaces(connection, [NSNumber(value: created)] as CFArray)
+            spaceID = created
+        }
+        attachedWindowNumbers.insert(windowNumber)
+        symbols.addWindows(
+            connection,
+            [NSNumber(value: windowNumber)] as CFArray,
+            [NSNumber(value: spaceID)] as CFArray
+        )
+    }
+
+    func detach(windowNumber: Int) {
+        guard windowNumber > 0, spaceID != 0, let symbols = Self.symbols else { return }
+        attachedWindowNumbers.remove(windowNumber)
+        symbols.removeWindows(
+            symbols.mainConnection(),
+            [NSNumber(value: windowNumber)] as CFArray,
+            [NSNumber(value: spaceID)] as CFArray
+        )
+    }
+
+    func destroy() {
+        guard spaceID != 0, let symbols = Self.symbols else { return }
+        let connection = symbols.mainConnection()
+        let space = spaceID
+        let windows = Array(attachedWindowNumbers)
+        attachedWindowNumbers.removeAll()
+        spaceID = 0
+        if !windows.isEmpty {
+            symbols.removeWindows(
+                connection,
+                windows.map(NSNumber.init(value:)) as CFArray,
+                [NSNumber(value: space)] as CFArray
+            )
+        }
+        _ = symbols.hideSpaces(connection, [NSNumber(value: space)] as CFArray)
+        _ = symbols.spaceDestroy(connection, space)
+    }
+}
+
 @MainActor
 final class DesktopChangeTooltip: NSObject {
     // Native glass draws its rim and optical effects beyond its layout bounds.
-    private static let glassOverflowInset: CGFloat = 10
+    // Asymmetric headroom lets Swipe Glide translate and bounce horizontally
+    // while giving the collapsing Hide orb room to travel straight into the
+    // notch / top screen edge without per-frame WindowServer frame moves.
+    // Sit above notch-HUD utilities (e.g., Droppy at layer 100 in a level-400
+    // overlay Space) while remaining below screen savers and system indicators.
+    static let overlayWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+    static let horizontalCanvasInset: CGFloat = 44
+    static let topCanvasInset: CGFloat = 56
+    static let bottomCanvasInset: CGFloat = 18
+
+    private static func panelRect(expandingPill pillRect: NSRect) -> NSRect {
+        NSRect(
+            x: pillRect.minX - horizontalCanvasInset,
+            y: pillRect.minY - bottomCanvasInset,
+            width: pillRect.width + horizontalCanvasInset * 2,
+            height: pillRect.height + bottomCanvasInset + topCanvasInset
+        )
+    }
+
+    private static func pillRect(inPanelBounds bounds: NSRect) -> NSRect {
+        NSRect(
+            x: bounds.minX + horizontalCanvasInset,
+            y: bounds.minY + bottomCanvasInset,
+            width: bounds.width - horizontalCanvasInset * 2,
+            height: bounds.height - bottomCanvasInset - topCanvasInset
+        )
+    }
     private static let hostHasInternalBattery: Bool = {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
@@ -484,6 +1220,9 @@ final class DesktopChangeTooltip: NSObject {
 
     /// Looks up a desktop's app icons, calling back on the main thread.
     var appIconProvider: ((UInt64, @escaping @MainActor ([DesktopChangeAppIcon]) -> Void) -> Void)?
+    /// Returns the live active Space ID for a display (bypassing cached state)
+    /// before restoring a cancelled gesture's icons.
+    var currentSpaceIDProvider: (@MainActor (CGDirectDisplayID) -> UInt64?)?
     /// Brings forward the app whose icon was clicked.
     var onAppIconClick: ((pid_t) -> Void)?
     /// Follows the pointer while the pill shows, so the pill takes clicks
@@ -503,7 +1242,11 @@ final class DesktopChangeTooltip: NSObject {
     private var presentation: DispatchWorkItem?
     private var dismissal: DispatchWorkItem?
     private var activePanel: DesktopTooltipAnchorPanel?
+    private let overlaySpace = DesktopOverlaySpace()
+    private var appearanceObservation: NSKeyValueObservation?
     private var gestureContactsActive = false
+    private var dockSwipeActive = false
+    private var gestureOrSwipeActive: Bool { gestureContactsActive || dockSwipeActive }
     private var presentationActive = false
     private var readingDuration: TimeInterval { Self.duration }
     /// Whether this pill has the app icon row. Set when the pill is created,
@@ -514,7 +1257,6 @@ final class DesktopChangeTooltip: NSObject {
     /// shrinks smoothly as they change.
     private var iconRowCount = 1
     private weak var iconAreaHeightConstraint: NSLayoutConstraint?
-    private var resizeAnimation: EasedAnimation?
     /// A new pill waiting for its icons before it fades in.
     private weak var pendingRevealPanel: NSPanel?
     private var iconAreaHeight: CGFloat {
@@ -528,16 +1270,38 @@ final class DesktopChangeTooltip: NSObject {
     }
     private var contentWidth: CGFloat = 220
     private var generation = 0
+    private var exitGeneration = 0
     private var latestDestinations: [DesktopChangeDestination] = []
     private var displayedDestination: DesktopChangeDestination?
     private weak var titleLabel: NSTextField?
+    private weak var carouselTitleView: DesktopCarouselTitleView?
     private weak var subtitleLabel: NSTextField?
     private weak var destinationIcon: NSImageView?
     /// Holds the column of icon rows, plus the outgoing column during a fade.
     private weak var appIconArea: NSView?
     /// The current column of icon rows.
     private weak var appIconStrip: NSStackView?
+    private var iconSwapGeneration = 0
+    private static let iconFadeOutDuration: TimeInterval = 0.10
+    private static let iconFadeInDuration: TimeInterval = 0.22
+    private static let iconBloomDelay: TimeInterval = 0.04
+    private static let iconHiddenScale: CGFloat = 0.90
+    private static let swipeLandingRevealDelay: TimeInterval = 0.20
+    private static let cancelledGestureRevealDelay: TimeInterval = 1.80
+    private static let switchLandingRevealDelay: TimeInterval = 0.26
+    private static let coldEnterLandingRevealDelay: TimeInterval = 0.24
+    private var iconFadeAnimation: EasedAnimation?
+    private var currentIconStripAlpha: CGFloat = 1
+    private var currentIconStripScale: CGFloat = 1
+    private var iconsTuckedForTransition = false
+    private var gestureDidSwitchDesktop = false
+    private var iconRevealWorkItem: DispatchWorkItem?
+    private var iconBloomWorkItem: DispatchWorkItem?
+    private var pendingLandedIcons: (spaceID: UInt64, icons: [DesktopChangeAppIcon])?
+    private var cancelledGestureIcons: (spaceID: UInt64, icons: [DesktopChangeAppIcon])?
     private weak var pillSurface: NSView?
+    private weak var contentContainerView: NSView?
+    private var contentContainerWidthConstraint: NSLayoutConstraint?
     private var displayedAppIcons: [DesktopChangeAppIcon] = []
     private let appIconSize: CGFloat = 20
     private var canRemainVisible: (@MainActor () -> Bool)?
@@ -550,21 +1314,135 @@ final class DesktopChangeTooltip: NSObject {
     /// Lookups still under way, with whatever is waiting for each.
     private var prefetchWaiters: [UInt64: [@MainActor ([DesktopChangeAppIcon]) -> Void]] = [:]
     private static let prefetchedIconsLifetime: TimeInterval = 4
-    /// The pill eases in, settling this far down into place.
-    private static let revealDrop: CGFloat = 5
-    private static let revealDuration: TimeInterval = 0.25
-    private static let exitDuration: TimeInterval = 0.4
+    // Calm pill-only Swipe Glide on Show + circular glass orb collapse upward
+    // into the notch on Hide.
+    private static let enterHorizontalOffset: CGFloat = 18
+    private static let enterVerticalOffset: CGFloat = 2
+    private static let enterInitialScale: CGFloat = 0.97
+    private static let enterFadeDuration: TimeInterval = 0.24
+    private static let boundaryEnterFadeDuration: TimeInterval = 0.11
+    private static let orbSize: CGFloat = 26
+    private static let morphStiffness: CGFloat = 260
+    private static let morphDamping: CGFloat = 24
+    private static let retractLiftStiffness: CGFloat = 220
+    private static let retractLiftDamping: CGFloat = 23
+    private static let exitLiftDelay: TimeInterval = 0.045
+    private static let expandLiftOffset: CGFloat = 5
+    private static let contentHideDuration: TimeInterval = 0.09
+    private static let orbFadeOutDelay: TimeInterval = 0.195
+    private static let orbFadeOutDuration: TimeInterval = 0.11
+    private static let boundaryRevealIconWait: TimeInterval = 0.035
+    private static let switchFollowThroughVelocity: CGFloat = 78
+    private static let boundaryReboundVelocity: CGFloat = 420
+    private static let maxHorizontalExcursion: CGFloat = 28
+    private static let sizeSpringStiffness: CGFloat = 195
+    private static let sizeSpringDamping: CGFloat = 23
+    private static let shrinkHeightDelay: TimeInterval = 0.045
+    private var motionDriver: DisplayLinkDriver?
+    private var morphProgress = SpringScalar(value: 1, stiffness: 260, damping: 24)
+    private var pillWidthSpring = SpringScalar(value: 220, stiffness: 195, damping: 23)
+    private var pillHeightSpring = SpringScalar(value: 44, stiffness: 195, damping: 23)
+    private var sizeDelayRemaining: TimeInterval = 0
+    private var glideX = SpringScalar(value: 0, stiffness: 150, damping: 21)
+    private var glideY = SpringScalar(value: 0, stiffness: 150, damping: 21)
+    private var glideScale = SpringScalar(value: 1, stiffness: 150, damping: 21)
+    private var exitFadeWorkItem: DispatchWorkItem?
+    private var exitLiftDelayRemaining: TimeInterval = 0
+    private static let enterDigitSlideDelay: TimeInterval = 0.045
+    private var pendingEnterPreviousNumber: Int?
+    private var pendingRevealDirection: DesktopChangeDirection = .none
+    private var pendingRevealBoundaryBounce = false
+    func setEnabled(_ enabled: Bool) {
+        if !enabled {
+            resetPanel()
+            purgeCaches()
+        }
+    }
+
+    func purgeCaches() {
+        prefetchedAppIcons.removeAll()
+        if !presentationActive {
+            displayedAppIcons.removeAll()
+        }
+        releaseDragPanelsIfIdle()
+    }
+
+    private func releaseDragPanelsIfIdle() {
+        if !isDraggingIcon, let panel = dragImagePanel {
+            panel.orderOut(nil)
+            overlaySpace.detach(windowNumber: panel.windowNumber)
+            panel.contentView = nil
+            panel.close()
+            dragImagePanel = nil
+        }
+        if !isDraggingIcon, !closeTargetShowing, let panel = closeTargetPanel {
+            stopCloseTargetLink()
+            panel.orderOut(nil)
+            overlaySpace.detach(windowNumber: panel.windowNumber)
+            panel.contentView = nil
+            panel.close()
+            closeTargetPanel = nil
+            closeTargetView = nil
+        }
+    }
+
     func resetPanel() {
+        iconSwapGeneration &+= 1
+        iconFadeAnimation?.invalidate()
+        iconFadeAnimation = nil
+        iconRevealWorkItem?.cancel()
+        iconRevealWorkItem = nil
+        iconBloomWorkItem?.cancel()
+        iconBloomWorkItem = nil
+        iconsTuckedForTransition = false
+        gestureDidSwitchDesktop = false
+        dockSwipeActive = false
+        pendingLandedIcons = nil
+        cancelledGestureIcons = nil
+        sizeDelayRemaining = 0
+        currentIconStripAlpha = 1
+        currentIconStripScale = 1
+        exitFadeWorkItem?.cancel()
+        exitFadeWorkItem = nil
+        exitGeneration &+= 1
+        exitLiftDelayRemaining = 0
         dismiss(animated: false)
+        if let panel = activePanel {
+            panel.orderOut(nil)
+            overlaySpace.detach(windowNumber: panel.windowNumber)
+            panel.contentView = nil
+            panel.close()
+        }
         activePanel = nil
         titleLabel = nil
+        carouselTitleView = nil
         subtitleLabel = nil
         destinationIcon = nil
         appIconArea = nil
         appIconStrip = nil
         pillSurface = nil
+        contentContainerView = nil
+        contentContainerWidthConstraint = nil
         displayedAppIcons = []
         iconRowCount = 1
+        pendingEnterPreviousNumber = nil
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        purgeCaches()
+        overlaySpace.destroy()
+    }
+
+    /// Windows hosted in a private SkyLight overlay Space can report
+    /// `isOnActiveSpace == false`, causing AppKit to skip propagating system
+    /// Light/Dark changes to them. Refreshing the panel while preserving
+    /// `appearance == nil` keeps native glass following system appearance.
+    private func syncOverlayAppearance() {
+        guard let effective = NSApp?.effectiveAppearance else { return }
+        for panel in [activePanel, closeTargetPanel] {
+            guard let panel, panel.appearance == nil else { continue }
+            panel.appearance = effective
+            panel.appearance = nil
+        }
     }
 
     private var isPresented: Bool {
@@ -572,16 +1450,65 @@ final class DesktopChangeTooltip: NSObject {
     }
 
     func desktopGestureContactsChanged(_ fingers: Int) {
+        let wasActive = gestureContactsActive
         gestureContactsActive = fingers >= 3
         if gestureContactsActive {
             dismissalDeadline = ProcessInfo.processInfo.systemUptime + readingDuration
             // A showing pill has to be on the next desktop before the swipe slides it in.
             if presentationActive, let activePanel { restoreToEveryDesktop(activePanel) }
+            iconRevealWorkItem?.cancel()
+            iconRevealWorkItem = nil
+            if !wasActive && !dockSwipeActive {
+                gestureDidSwitchDesktop = false
+            }
+        } else if wasActive && !dockSwipeActive && presentationActive && iconsTuckedForTransition {
+            scheduleGestureEndReveal()
         }
     }
 
+    func desktopHorizontalSwipeStarted() {
+        dismissalDeadline = ProcessInfo.processInfo.systemUptime + readingDuration
+        if presentationActive, let activePanel { restoreToEveryDesktop(activePanel) }
+        iconRevealWorkItem?.cancel()
+        iconRevealWorkItem = nil
+        if presentationActive, showsIconRow, appIconProvider != nil, !reducesMotion, !iconsTuckedForTransition {
+            tuckIconsForTransition(preservingCurrentIcons: true)
+        }
+    }
+
+    func desktopDockSwipeChanged(active: Bool) {
+        let wasSwipeActive = dockSwipeActive
+        dockSwipeActive = active
+        if active {
+            dismissalDeadline = ProcessInfo.processInfo.systemUptime + readingDuration
+            if presentationActive, let activePanel { restoreToEveryDesktop(activePanel) }
+            iconRevealWorkItem?.cancel()
+            iconRevealWorkItem = nil
+            if !wasSwipeActive && !gestureContactsActive {
+                gestureDidSwitchDesktop = false
+            }
+        } else if wasSwipeActive && !gestureContactsActive && presentationActive && iconsTuckedForTransition {
+            scheduleGestureEndReveal()
+        }
+    }
+
+    private func scheduleGestureEndReveal() {
+        if gestureDidSwitchDesktop {
+            scheduleIconLandingReveal(delay: Self.swipeLandingRevealDelay, allowCancelledRestore: false)
+        } else {
+            scheduleIconLandingReveal(delay: Self.cancelledGestureRevealDelay, allowCancelledRestore: true)
+        }
+    }
+
+    func stepAsideIfNeeded() {
+        guard isPresented, mustStepAside() else { return }
+        dismiss(animated: true)
+    }
+
     func update(_ destinations: [DesktopChangeDestination], preferredDisplayID: CGDirectDisplayID,
+                directions: [CGDirectDisplayID: DesktopChangeDirection] = [:],
                 canPresent: @escaping @MainActor () -> Bool) {
+        let previousDestinations = latestDestinations
         latestDestinations = destinations
         canRemainVisible = canPresent
         let changed = tracker.update(destinations)
@@ -590,31 +1517,83 @@ final class DesktopChangeTooltip: NSObject {
             return
         }
         guard let destination = changed.first(where: { $0.displayID == preferredDisplayID }) ?? changed.first else {
+            if isPresented && mustStepAside() {
+                dismiss(animated: true)
+                return
+            }
             if let displayedDestination,
                let current = destinations.first(where: { $0.displayID == displayedDestination.displayID }),
                current != displayedDestination, isPresented {
-                updateContent(current)
+                updateContent(current, direction: directions[current.displayID] ?? .none)
             }
             return
         }
-        if isPresented && mustStepAside() {
-            dismiss(animated: true)
+        let direction = directions[destination.displayID] ?? .none
+        let previousDestination = previousDestinations.first(where: { $0.displayID == destination.displayID })
+        let enterPreviousNumber = previousDestination.flatMap {
+            DesktopTitleParts.parse(formatLabels(for: $0).title)?.number
+        }
+        if mustStepAside() {
+            if isPresented {
+                dismiss(animated: true)
+            } else {
+                generation += 1
+                presentation?.cancel()
+                presentation = nil
+            }
+            pendingEnterPreviousNumber = enterPreviousNumber
+            schedule(destination, direction: direction, generation: generation,
+                     readiness: DesktopTooltipReadiness(), attemptsRemaining: 150, canPresent: canPresent)
             return
         }
         generation += 1
         presentation?.cancel()
         presentation = nil
         if isPresented {
-            updateContent(destination)
+            updateContent(destination, direction: direction)
             scheduleDismissal()
             return
         }
+        pendingEnterPreviousNumber = enterPreviousNumber
         guard canPresent() else {
-            schedule(destination, generation: generation,
-                     readiness: DesktopTooltipReadiness(), attemptsRemaining: 100, canPresent: canPresent)
+            schedule(destination, direction: direction, generation: generation,
+                     readiness: DesktopTooltipReadiness(), attemptsRemaining: 150, canPresent: canPresent)
             return
         }
-        show(destination)
+        show(destination, direction: direction, isBoundaryBounce: false)
+    }
+
+    /// Shows or refreshes the pill for the desktop currently active on a
+    /// display—such as when swiping past the first or last Space—without
+    /// modifying `DesktopChangeTracker`'s baseline.
+    func showCurrent(_ destination: DesktopChangeDestination,
+                     direction: DesktopChangeDirection = .none,
+                     isBoundaryBounce: Bool = false,
+                     canPresent: @escaping @MainActor () -> Bool) {
+        canRemainVisible = canPresent
+        guard UserDefaults.standard.bool(forKey: Self.preferenceKey) else {
+            dismiss()
+            return
+        }
+        if mustStepAside() {
+            if isPresented { dismiss(animated: true) }
+            return
+        }
+        guard canPresent() else { return }
+        generation += 1
+        presentation?.cancel()
+        presentation = nil
+        if isPresented {
+            updateContent(destination, direction: .none)
+            if isBoundaryBounce && direction != .none
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                applyBoundaryBounceImpulse(direction: direction)
+            }
+            scheduleDismissal()
+            return
+        }
+        pendingEnterPreviousNumber = nil
+        show(destination, direction: direction, isBoundaryBounce: isBoundaryBounce)
     }
 
     /// Looks up the app icons of the desktops a swipe could go to, so the
@@ -622,6 +1601,8 @@ final class DesktopChangeTooltip: NSObject {
     func prefetchAppIcons(for spaceIDs: [UInt64]) {
         guard Self.showsAppIcons, let appIconProvider,
               UserDefaults.standard.bool(forKey: Self.preferenceKey) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        prefetchedAppIcons = prefetchedAppIcons.filter { now - $0.value.time < Self.prefetchedIconsLifetime }
         for spaceID in spaceIDs where prefetchWaiters[spaceID] == nil {
             prefetchWaiters[spaceID] = []
             appIconProvider(spaceID) { [weak self] icons in
@@ -633,7 +1614,9 @@ final class DesktopChangeTooltip: NSObject {
         }
     }
 
-    private func schedule(_ destination: DesktopChangeDestination, generation: Int,
+    private func schedule(_ destination: DesktopChangeDestination,
+                          direction: DesktopChangeDirection,
+                          generation: Int,
                           readiness: DesktopTooltipReadiness,
                           attemptsRemaining: Int, canPresent: @escaping @MainActor () -> Bool) {
         let work = DispatchWorkItem { [weak self] in
@@ -643,17 +1626,17 @@ final class DesktopChangeTooltip: NSObject {
                   }),
                   UserDefaults.standard.bool(forKey: Self.preferenceKey) else { return }
             var readiness = readiness
-            guard readiness.update(isReady: canPresent(),
+            guard readiness.update(isReady: canPresent() && !self.mustStepAside(),
                                    now: ProcessInfo.processInfo.systemUptime,
                                    settlingDuration: 0.05) else {
                 if attemptsRemaining > 0 {
-                    self.schedule(destination, generation: generation, readiness: readiness,
+                    self.schedule(destination, direction: direction, generation: generation, readiness: readiness,
                                   attemptsRemaining: attemptsRemaining - 1, canPresent: canPresent)
                 }
                 return
             }
             self.presentation = nil
-            self.show(current)
+            self.show(current, direction: direction, isBoundaryBounce: false)
         }
         presentation = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
@@ -663,46 +1646,82 @@ final class DesktopChangeTooltip: NSObject {
         cancelIconDrag()
         stopFollowingPointer()
         generation += 1
-        let closingGeneration = generation
+        iconSwapGeneration &+= 1
+        iconFadeAnimation?.invalidate()
+        iconFadeAnimation = nil
+        iconRevealWorkItem?.cancel()
+        iconRevealWorkItem = nil
+        iconBloomWorkItem?.cancel()
+        iconBloomWorkItem = nil
+        iconsTuckedForTransition = false
+        gestureDidSwitchDesktop = false
+        dockSwipeActive = false
+        pendingLandedIcons = nil
+        cancelledGestureIcons = nil
+        sizeDelayRemaining = 0
+        currentIconStripAlpha = 1
+        currentIconStripScale = 1
+        exitGeneration &+= 1
+        let closingGeneration = exitGeneration
         presentation?.cancel()
         presentation = nil
         dismissal?.cancel()
         dismissal = nil
+        exitFadeWorkItem?.cancel()
+        exitFadeWorkItem = nil
+        exitLiftDelayRemaining = 0
+        pendingEnterPreviousNumber = nil
         presentationActive = false
         pendingRevealPanel = nil
-        resizeAnimation?.invalidate()
-        resizeAnimation = nil
-        guard let panel = activePanel else { return }
+        prefetchedAppIcons.removeAll()
+        guard let panel = activePanel else {
+            stopMotionDriver(snapToRest: true)
+            return
+        }
         // Keep the window and native glass alive for the next presentation.
         // A late fade completion must never hide a newly refreshed capsule.
         if animated && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            // The reverse of the reveal: a soft fade as the pill drifts back
-            // up toward the menu bar. A desktop change meanwhile brings it
-            // back from wherever it is.
-            if let view = panel.contentView {
-                let start = panel.frame
-                let scale = panel.backingScaleFactor
-                resizeAnimation = EasedAnimation(view: view, duration: Self.exitDuration,
-                                                 curve: easeInOutCubic) { [weak panel] progress, _ in
-                    guard let panel else { return }
-                    let y = ((start.minY + Self.revealDrop * progress) * scale).rounded() / scale
-                    panel.setFrame(NSRect(x: start.minX, y: y, width: start.width, height: start.height),
-                                   display: true)
+            // Fade content out first, collapse into the circular glass orb,
+            // lift straight into the notch/top bezel, then fade the orb out.
+            exitLiftDelayRemaining = Self.exitLiftDelay
+            morphProgress.stiffness = Self.morphStiffness
+            morphProgress.damping = Self.morphDamping
+            morphProgress.target = 0
+            glideY.stiffness = Self.retractLiftStiffness
+            glideY.damping = Self.retractLiftDamping
+            glideY.target = notchRetractLift(for: panel)
+            glideX.target = 0
+            glideScale.target = 1
+            startMotionDriverIfNeeded()
+            if let contentContainerView {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.contentHideDuration
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0, 0.67, 0)
+                    contentContainerView.animator().alphaValue = 0
                 }
             }
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Self.exitDuration
-                // Eases in and out like a sine, with no sudden start or stop.
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.37, 0, 0.63, 1)
-                panel.animator().alphaValue = 0
-            } completionHandler: { [weak self, weak panel] in
-                Task { @MainActor in
-                    guard let self, self.generation == closingGeneration,
-                          !self.presentationActive else { return }
-                    panel?.orderOut(nil)
+            let fadeOut = DispatchWorkItem { [weak self, weak panel] in
+                guard let self, let panel,
+                      self.exitGeneration == closingGeneration,
+                      !self.presentationActive else { return }
+                self.exitFadeWorkItem = nil
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.orbFadeOutDuration
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0, 0.67, 0)
+                    panel.animator().alphaValue = 0
+                } completionHandler: { [weak self, weak panel] in
+                    Task { @MainActor in
+                        guard let self, self.exitGeneration == closingGeneration,
+                              !self.presentationActive else { return }
+                        self.stopMotionDriver(snapToRest: true)
+                        panel?.orderOut(nil)
+                    }
                 }
             }
+            exitFadeWorkItem = fadeOut
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.orbFadeOutDelay, execute: fadeOut)
         } else {
+            stopMotionDriver(snapToRest: true)
             panel.orderOut(nil)
         }
     }
@@ -744,15 +1763,65 @@ final class DesktopChangeTooltip: NSObject {
         return max(minimumWidth, min(380, calculated))
     }
 
+    private func notchRetractLift(for panel: NSPanel) -> CGFloat {
+        let restingTop = restingPillFrame(in: panel).maxY
+        let screen = displayedDestination.flatMap { NSScreen.screen(withDisplayID: $0.displayID) }
+            ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let screen else { return 42 }
+        let distanceToScreenTop = max(0, screen.frame.maxY - restingTop)
+        let hasNotch: Bool
+        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
+           right.minX > left.maxX {
+            hasNotch = true
+        } else {
+            hasNotch = false
+        }
+        let screenFrame = screen.frame
+        let hasScreenAbove = NSScreen.screens.contains { other in
+            guard other != screen else { return false }
+            let otherFrame = other.frame
+            let verticallyAdjacent = abs(otherFrame.minY - screenFrame.maxY) <= 2
+            let horizontallyOverlaps = otherFrame.maxX > screenFrame.minX
+                && otherFrame.minX < screenFrame.maxX
+            return verticallyAdjacent && horizontallyOverlaps
+        }
+        if hasNotch {
+            // Tuck the 26×26 collapsed orb completely inside the physical notch
+            // while stopping 1 pt shy of screen.frame.maxY so it never crosses
+            // onto a stacked display above.
+            return min(Self.topCanvasInset - 2, max(34, distanceToScreenTop - 1))
+        }
+        if hasScreenAbove {
+            return min(Self.topCanvasInset - 2, max(24, distanceToScreenTop - 1))
+        }
+        // Standalone/side-by-side non-notched display: rise right into the top bezel.
+        return min(Self.topCanvasInset - 2, max(36, distanceToScreenTop + 4))
+    }
+
+    private func restingPillFrame(in panel: NSPanel) -> NSRect {
+        let top = panel.frame.maxY - Self.topCanvasInset
+        let width = pillWidthSpring.value > 0
+            ? pillWidthSpring.value
+            : max(0, panel.frame.width - Self.horizontalCanvasInset * 2)
+        let height = pillHeightSpring.value > 0
+            ? pillHeightSpring.value
+            : max(0, panel.frame.height - Self.topCanvasInset - Self.bottomCanvasInset)
+        return NSRect(x: panel.frame.midX - width / 2, y: top - height, width: width, height: height)
+    }
+
     private func panelFrame(for width: CGFloat, destination: DesktopChangeDestination) -> NSRect {
-        let pillHeight = currentPillHeight
+        panelFrame(forPillWidth: width, pillHeight: currentPillHeight, destination: destination)
+    }
+
+    private func panelFrame(forPillWidth width: CGFloat,
+                            pillHeight: CGFloat,
+                            destination: DesktopChangeDestination) -> NSRect {
         let gapBelowMenuBar: CGFloat = 6
         let screen = NSScreen.screen(withDisplayID: destination.displayID)
             ?? NSScreen.main ?? NSScreen.screens.first
 
         guard let screen else {
-            return NSRect(x: 0, y: 0, width: width, height: pillHeight)
-                .insetBy(dx: -Self.glassOverflowInset, dy: -Self.glassOverflowInset)
+            return Self.panelRect(expandingPill: NSRect(x: 0, y: 0, width: width, height: pillHeight))
         }
 
         let anchor = DesktopTooltipPlacement.centeredMenuBarAnchor(
@@ -764,21 +1833,71 @@ final class DesktopChangeTooltip: NSObject {
         if minX <= maxX {
             panelX = min(max(panelX, minX), maxX)
         }
-        return NSRect(x: panelX, y: panelY, width: width, height: pillHeight)
-            .insetBy(dx: -Self.glassOverflowInset, dy: -Self.glassOverflowInset)
+        return Self.panelRect(expandingPill: NSRect(x: panelX, y: panelY, width: width, height: pillHeight))
     }
 
-    private func updateContent(_ destination: DesktopChangeDestination, requestsIcons: Bool = true) {
+    private func updateContent(_ destination: DesktopChangeDestination,
+                               requestsIcons: Bool = true,
+                               direction: DesktopChangeDirection = .none) {
         // A pill already showing stays with you only if it's on every desktop.
         if presentationActive, let activePanel { restoreToEveryDesktop(activePanel) }
         let shouldAnimate = presentationActive && activePanel?.isVisible == true
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let labels = formatLabels(for: destination)
+        let previousTitle = displayedDestination.map { formatLabels(for: $0).title }
+        let desktopChanged = displayedDestination?.spaceID != destination.spaceID
+
+        // Numbered desktops use the Crisp Slot carousel; fullscreen and custom
+        // titles fall back to the plain label with a cross-fade.
+        if let newParts = DesktopTitleParts.parse(labels.title), let carousel = carouselTitleView {
+            let wasCarouselVisible = !carousel.isHidden
+            let oldNumber = wasCarouselVisible
+                ? carousel.currentNumber
+                : previousTitle.flatMap { DesktopTitleParts.parse($0)?.number }
+            titleLabel?.isHidden = true
+            carousel.isHidden = false
+            let effectiveDirection: DesktopChangeDirection
+            if direction != .none {
+                effectiveDirection = direction
+            } else if desktopChanged, let oldNumber, oldNumber != newParts.number {
+                effectiveDirection = newParts.number > oldNumber ? .forward : .backward
+            } else {
+                effectiveDirection = .none
+            }
+            if shouldAnimate && wasCarouselVisible && effectiveDirection != .none,
+               let oldNumber, oldNumber != newParts.number {
+                carousel.animateTransition(
+                    from: oldNumber,
+                    to: newParts,
+                    direction: effectiveDirection,
+                    animateSuffixChange: true,
+                    delay: 0
+                )
+                startMotionDriverIfNeeded()
+            } else {
+                carousel.setStatic(newParts, animateSuffixChange: shouldAnimate && wasCarouselVisible)
+            }
+        } else {
+            carouselTitleView?.snapToRest()
+            carouselTitleView?.isHidden = true
+            let wasHidden = titleLabel?.isHidden == true
+            titleLabel?.isHidden = false
+            if let label = titleLabel, label.stringValue != labels.title {
+                if shouldAnimate && !wasHidden {
+                    label.wantsLayer = true
+                    let fade = CATransition()
+                    fade.type = .fade
+                    fade.duration = 0.16
+                    label.layer?.add(fade, forKey: "desktopNumberChange")
+                }
+                label.stringValue = labels.title
+            }
+        }
+
         // Fade only text that changes. The fade drops a label's glass vibrancy
         // while it runs, so an unchanged display name would flash the backdrop's
         // color on every switch.
-        for (label, text) in [(titleLabel, labels.title), (subtitleLabel, labels.subtitle)] {
-            guard let label, label.stringValue != text else { continue }
+        if let label = subtitleLabel, label.stringValue != labels.subtitle {
             if shouldAnimate {
                 label.wantsLayer = true
                 let fade = CATransition()
@@ -786,18 +1905,37 @@ final class DesktopChangeTooltip: NSObject {
                 fade.duration = 0.16
                 label.layer?.add(fade, forKey: "desktopNumberChange")
             }
-            label.stringValue = text
+            label.stringValue = labels.subtitle
         }
-        let desktopChanged = displayedDestination?.spaceID != destination.spaceID
         displayedDestination = destination
-        if desktopChanged && requestsIcons { requestAppIcons(for: destination, crossFade: shouldAnimate) }
+        let targetWidth = calculateContentWidth(titleText: labels.title, subtitleText: labels.subtitle)
+        contentWidth = targetWidth
+        contentContainerWidthConstraint?.constant = targetWidth - Self.pillLeadingPadding - Self.pillTrailingPadding
+        if shouldAnimate && direction != .none && desktopChanged {
+            glideX.stiffness = 140
+            glideX.damping = 20
+            glideX.target = 0
+            glideX.velocity = min(max(glideX.velocity + direction.sign * Self.switchFollowThroughVelocity, -220), 220)
+            startMotionDriverIfNeeded()
+        }
+        if desktopChanged {
+            gestureDidSwitchDesktop = true
+            dockSwipeActive = false
+            cancelledGestureIcons = nil
+        }
+        if desktopChanged && showsIconRow && appIconProvider != nil && shouldAnimate {
+            tuckIconsForTransition(preservingCurrentIcons: false)
+            if requestsIcons { requestAppIcons(for: destination, crossFade: true) }
+            scheduleIconLandingReveal(delay: Self.switchLandingRevealDelay, allowCancelledRestore: false)
+        } else if desktopChanged && requestsIcons {
+            requestAppIcons(for: destination, crossFade: shouldAnimate)
+        }
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         destinationIcon?.image = NSImage(systemSymbolName: symbolName(for: destination), accessibilityDescription: nil)?
             .withSymbolConfiguration(symbolConfig)
         destinationIcon?.contentTintColor = destination.isFullscreen ? .systemGreen : .systemBlue
 
-        resizePanel(toContentWidth: calculateContentWidth(titleText: labels.title, subtitleText: labels.subtitle),
-                    destination: destination)
+        resizePanel(toContentWidth: targetWidth, destination: destination)
     }
 
     private func scheduleDismissal() {
@@ -816,7 +1954,7 @@ final class DesktopChangeTooltip: NSObject {
             let now = ProcessInfo.processInfo.systemUptime
             let ready = self.canRemainVisible?() != false
             // It also stays while the pointer rests on it, to pick an app.
-            if !ready || self.gestureContactsActive || self.pointerIsOverPill || self.isDraggingIcon {
+            if !ready || self.gestureOrSwipeActive || self.pointerIsOverPill || self.isDraggingIcon {
                 self.dismissalDeadline = now + self.readingDuration
             }
             if now >= self.dismissalDeadline {
@@ -829,22 +1967,46 @@ final class DesktopChangeTooltip: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: close)
     }
 
-    private func show(_ destination: DesktopChangeDestination) {
+    private func show(_ destination: DesktopChangeDestination,
+                      direction: DesktopChangeDirection,
+                      isBoundaryBounce: Bool) {
+        exitFadeWorkItem?.cancel()
+        exitFadeWorkItem = nil
+        exitGeneration &+= 1
+        exitLiftDelayRemaining = 0
         if let panel = activePanel {
             let wasVisible = panel.isVisible && panel.alphaValue > 0
+            let coldTuck = !wasVisible && showsIconRow && appIconProvider != nil && !reducesMotion
             if !wasVisible {
                 appIconArea?.subviews.forEach { $0.removeFromSuperview() }
                 appIconStrip = nil
                 displayedAppIcons = []
-                setIconRowCount(1)
+                iconRevealWorkItem?.cancel()
+                iconRevealWorkItem = nil
+                iconBloomWorkItem?.cancel()
+                iconBloomWorkItem = nil
+                pendingLandedIcons = nil
+                cancelledGestureIcons = nil
+                gestureDidSwitchDesktop = !isBoundaryBounce
+                dockSwipeActive = false
+                iconsTuckedForTransition = coldTuck
+                setIconRowCount(coldTuck ? 0 : 1)
             } else {
-                // Caught fading out: it glides back down from where it drifted.
+                // Caught fading out: it redirects smoothly back into view.
                 presentationActive = true
             }
-            updateContent(destination, requestsIcons: wasVisible)
+            updateContent(destination, requestsIcons: wasVisible, direction: wasVisible ? direction : .none)
             presentationActive = true
             scheduleDismissal()
-            if wasVisible { reveal(panel) } else { revealWithIcons(panel, destination: destination) }
+            if wasVisible {
+                reveal(panel, direction: direction, isBoundaryBounce: isBoundaryBounce)
+            } else if coldTuck {
+                requestAppIcons(for: destination, crossFade: true)
+                reveal(panel, direction: direction, isBoundaryBounce: isBoundaryBounce)
+                scheduleIconLandingReveal(delay: Self.coldEnterLandingRevealDelay, allowCancelledRestore: false)
+            } else {
+                revealWithIcons(panel, destination: destination, direction: direction, isBoundaryBounce: isBoundaryBounce)
+            }
             return
         }
 
@@ -852,37 +2014,29 @@ final class DesktopChangeTooltip: NSObject {
         guard let panel = activePanel else { return }
         presentationActive = true
         scheduleDismissal()
-        revealWithIcons(panel, destination: destination)
-    }
-
-    /// Builds the pill's window ahead of the first desktop change, so that
-    /// one appears as quickly as every later one. The window is drawn once,
-    /// invisibly, then stays hidden until it's needed.
-    func prepare(for destination: DesktopChangeDestination) {
-        guard activePanel == nil, !preparing, UserDefaults.standard.bool(forKey: Self.preferenceKey) else { return }
-        preparing = true
-        // Out of the way of everything else DockAway does as it starts.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            self.preparing = false
-            guard self.activePanel == nil, UserDefaults.standard.bool(forKey: Self.preferenceKey) else { return }
-            self.buildPanel(for: destination)
-            guard let panel = self.activePanel else { return }
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
-            panel.contentView?.displayIfNeeded()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak panel] in
-                guard let self, !self.presentationActive else { return }
-                panel?.orderOut(nil)
-            }
+        if showsIconRow && appIconProvider != nil && !reducesMotion {
+            iconsTuckedForTransition = true
+            pendingLandedIcons = nil
+            cancelledGestureIcons = nil
+            gestureDidSwitchDesktop = !isBoundaryBounce
+            dockSwipeActive = false
+            requestAppIcons(for: destination, crossFade: true)
+            reveal(panel, direction: direction, isBoundaryBounce: isBoundaryBounce)
+            scheduleIconLandingReveal(delay: Self.coldEnterLandingRevealDelay, allowCancelledRestore: false)
+        } else {
+            revealWithIcons(panel, destination: destination, direction: direction, isBoundaryBounce: isBoundaryBounce)
         }
     }
+
+    /// Builds the pill's window lazily on first desktop change instead of
+    /// eagerly allocating glass/backing resources at launch.
+    func prepare(for destination: DesktopChangeDestination) {}
 
     /// Builds the pill's window, hidden, showing the given desktop.
     private func buildPanel(for destination: DesktopChangeDestination) {
         displayedAppIcons = []
         showsIconRow = Self.showsAppIcons
-        iconRowCount = 1
+        iconRowCount = (showsIconRow && appIconProvider != nil && !reducesMotion) ? 0 : 1
         let pillHeight = currentPillHeight
         let leadingPadding = Self.pillLeadingPadding
         let trailingPadding = Self.pillTrailingPadding
@@ -925,10 +2079,21 @@ final class DesktopChangeTooltip: NSObject {
         destinationIcon = icon
         displayedDestination = destination
 
+        let carousel = DesktopCarouselTitleView()
+        carouselTitleView = carousel
+        if let parts = DesktopTitleParts.parse(labels.title) {
+            carousel.setStatic(parts, animateSuffixChange: false)
+            carousel.isHidden = false
+            title.isHidden = true
+        } else {
+            carousel.isHidden = true
+            title.isHidden = false
+        }
+
         // The display glyph sits just left of the title, and the two are
         // centered over the display name. The app icons get their own row
         // beneath, centered in the pill.
-        let titleRow = NSStackView(views: [icon, title])
+        let titleRow = NSStackView(views: [icon, title, carousel])
         titleRow.orientation = .horizontal
         titleRow.alignment = .centerY
         titleRow.spacing = spacingAfterIcon
@@ -968,11 +2133,11 @@ final class DesktopChangeTooltip: NSObject {
         content.addSubview(containerRow)
         let surface: NSView
         if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: content.bounds)
-            glass.style = .clear
-            glass.cornerRadius = Self.cornerRadius(forHeight: pillHeight)
-            glass.contentView = content
-            surface = glass
+            surface = DesktopPillGlassSurfaceView(
+                frame: content.bounds,
+                content: content,
+                cornerRadius: Self.cornerRadius(forHeight: pillHeight)
+            )
         } else {
             let material = DesktopPillMaterialView(frame: content.bounds)
             material.material = .popover
@@ -981,18 +2146,24 @@ final class DesktopChangeTooltip: NSObject {
             material.addSubview(content)
             surface = material
         }
-        surface.autoresizingMask = [.width, .height]
+        surface.autoresizingMask = []
         pillSurface = surface
         // Inherit the system appearance so a retained pill follows Light and
         // Dark changes.
         surface.appearance = nil
 
         // The text keeps its place at the top while a second icon row grows
-        // the pill downward.
+        // the pill downward. Centering at fixed full width lets the clipped
+        // capsule expand from / collapse into a 44×44 orb with zero layout fights.
         let topInset = (Self.basePillHeight - labelRow.fittingSize.height) / 2
+        contentContainerView = containerRow
+        let containerWidth = containerRow.widthAnchor.constraint(
+            equalToConstant: contentWidth - leadingPadding - trailingPadding
+        )
+        contentContainerWidthConstraint = containerWidth
         NSLayoutConstraint.activate([
-            containerRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: leadingPadding),
-            containerRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -trailingPadding),
+            containerRow.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            containerWidth,
             containerRow.topAnchor.constraint(equalTo: content.topAnchor, constant: topInset),
             icon.widthAnchor.constraint(equalToConstant: iconSize),
             icon.heightAnchor.constraint(equalToConstant: iconSize)
@@ -1010,7 +2181,15 @@ final class DesktopChangeTooltip: NSObject {
         panel.hasShadow = false
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
-        panel.level = .statusBar
+        panel.level = Self.overlayWindowLevel
+        overlaySpace.attach(windowNumber: panel.windowNumber)
+        if appearanceObservation == nil {
+            appearanceObservation = NSApp?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    self?.syncOverlayAppearance()
+                }
+            }
+        }
         panel.collectionBehavior = [
             .canJoinAllSpaces,
             .stationary,
@@ -1018,26 +2197,44 @@ final class DesktopChangeTooltip: NSObject {
             .ignoresCycle
         ]
         let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        surface.frame = container.bounds.insetBy(
-            dx: Self.glassOverflowInset, dy: Self.glassOverflowInset)
+        surface.frame = Self.pillRect(inPanelBounds: container.bounds)
         container.addSubview(surface)
         panel.contentView = container
         container.layoutSubtreeIfNeeded()
         activePanel = panel
+        pillWidthSpring = SpringScalar(
+            value: contentWidth,
+            stiffness: Self.sizeSpringStiffness,
+            damping: Self.sizeSpringDamping
+        )
+        pillHeightSpring = SpringScalar(
+            value: pillHeight,
+            stiffness: Self.sizeSpringStiffness,
+            damping: Self.sizeSpringDamping
+        )
+        sizeDelayRemaining = 0
+        syncOverlayAppearance()
+        applyMotionLayout()
     }
 
     /// Fades the pill in with its icons already in place, waiting only briefly
     /// for them so a slow lookup never delays the pill.
-    private func revealWithIcons(_ panel: NSPanel, destination: DesktopChangeDestination) {
+    private func revealWithIcons(_ panel: NSPanel,
+                                 destination: DesktopChangeDestination,
+                                 direction: DesktopChangeDirection,
+                                 isBoundaryBounce: Bool) {
+        pendingRevealDirection = direction
+        pendingRevealBoundaryBounce = isBoundaryBounce
         guard showsIconRow, appIconProvider != nil else {
-            reveal(panel)
+            reveal(panel, direction: direction, isBoundaryBounce: isBoundaryBounce)
             return
         }
         pendingRevealPanel = panel
         requestAppIcons(for: destination, crossFade: false) { [weak self] in
             self?.finishPendingReveal(panel)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        let timeout = isBoundaryBounce ? Self.boundaryRevealIconWait : 0.15
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             self?.finishPendingReveal(panel)
         }
     }
@@ -1045,7 +2242,7 @@ final class DesktopChangeTooltip: NSObject {
     private func finishPendingReveal(_ panel: NSPanel) {
         guard pendingRevealPanel === panel, presentationActive else { return }
         pendingRevealPanel = nil
-        reveal(panel)
+        reveal(panel, direction: pendingRevealDirection, isBoundaryBounce: pendingRevealBoundaryBounce)
     }
 
     /// Fills in the destination desktop's app icons once they're looked up,
@@ -1057,18 +2254,25 @@ final class DesktopChangeTooltip: NSObject {
             return
         }
         let spaceID = destination.spaceID
+        func deliver(_ icons: [DesktopChangeAppIcon]) {
+            guard displayedDestination?.spaceID == spaceID, appIconArea != nil else { return }
+            if iconsTuckedForTransition {
+                pendingLandedIcons = (spaceID, icons)
+            } else if appIconStrip == nil && !icons.isEmpty && crossFade {
+                expandAndBloomIcons(icons)
+            } else {
+                setAppIcons(icons, crossFade: crossFade)
+            }
+        }
         if let prefetched = prefetchedAppIcons[spaceID],
            ProcessInfo.processInfo.systemUptime - prefetched.time < Self.prefetchedIconsLifetime {
-            if displayedDestination?.spaceID == spaceID, appIconArea != nil {
-                setAppIcons(prefetched.icons, crossFade: crossFade)
-            }
+            deliver(prefetched.icons)
             completion?()
             return
         }
         let apply: @MainActor ([DesktopChangeAppIcon]) -> Void = { [weak self] icons in
             defer { completion?() }
-            guard let self, self.displayedDestination?.spaceID == spaceID, self.appIconArea != nil else { return }
-            self.setAppIcons(icons, crossFade: crossFade)
+            self?.deliverIcons(icons, for: spaceID, crossFade: crossFade)
         }
         if prefetchWaiters[spaceID] != nil {
             prefetchWaiters[spaceID]?.append(apply)
@@ -1077,13 +2281,210 @@ final class DesktopChangeTooltip: NSObject {
         }
     }
 
-    private func setAppIcons(_ icons: [DesktopChangeAppIcon], crossFade: Bool) {
+    private func deliverIcons(_ icons: [DesktopChangeAppIcon], for spaceID: UInt64, crossFade: Bool) {
+        guard displayedDestination?.spaceID == spaceID, appIconArea != nil else { return }
+        if iconsTuckedForTransition {
+            pendingLandedIcons = (spaceID, icons)
+        } else if appIconStrip == nil && !icons.isEmpty && crossFade {
+            expandAndBloomIcons(icons)
+        } else {
+            setAppIcons(icons, crossFade: crossFade)
+        }
+    }
+
+    private func tuckIconsForTransition(preservingCurrentIcons: Bool) {
+        guard showsIconRow, appIconProvider != nil, !reducesMotion else { return }
+        iconRevealWorkItem?.cancel()
+        iconRevealWorkItem = nil
+        iconBloomWorkItem?.cancel()
+        iconBloomWorkItem = nil
+        iconsTuckedForTransition = true
+        if preservingCurrentIcons {
+            if let currentSpaceID = displayedDestination?.spaceID,
+               !displayedAppIcons.isEmpty,
+               cancelledGestureIcons?.spaceID != currentSpaceID {
+                cancelledGestureIcons = (currentSpaceID, displayedAppIcons)
+            }
+        } else {
+            cancelledGestureIcons = nil
+            pendingLandedIcons = nil
+        }
+        // Always drop stale displayed icons while tucked so frontmost-app
+        // notifications or later callbacks can never re-expand the old desktop.
+        displayedAppIcons = []
+        guard appIconStrip != nil || iconRowCount > 0 else { return }
+        iconFadeAnimation?.invalidate()
+        iconFadeAnimation = nil
+        let outgoing = appIconStrip
+        let outgoingAlpha = currentIconStripAlpha
+        let outgoingScale = currentIconStripScale
+        iconSwapGeneration &+= 1
+        let swapGen = iconSwapGeneration
+        appIconStrip = nil
+        appIconArea?.subviews.filter { $0 !== outgoing }.forEach { $0.removeFromSuperview() }
+        let shouldDelayShrink = outgoing != nil && outgoingAlpha > 0.01
+        setIconRowCount(0, delayShrink: shouldDelayShrink)
+
+        guard let outgoing, let area = appIconArea, outgoingAlpha > 0.01 else {
+            outgoing?.removeFromSuperview()
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+            currentIconStripAlpha = 1
+            currentIconStripScale = 1
+            return
+        }
+        let duration = max(0.045, Self.iconFadeOutDuration * Double(outgoingAlpha))
+        iconFadeAnimation = EasedAnimation(view: area, duration: duration, curve: easeOutSine) { [weak self, weak outgoing] progress, finished in
+            guard let self, self.iconSwapGeneration == swapGen else { return }
+            let alpha = outgoingAlpha * (1 - progress)
+            let scale = outgoingScale + (Self.iconHiddenScale - outgoingScale) * progress
+            if let outgoing {
+                Self.applyIconStripPresentation(outgoing, alpha: alpha, scale: scale)
+            }
+            self.currentIconStripAlpha = alpha
+            self.currentIconStripScale = scale
+            if finished {
+                outgoing?.removeFromSuperview()
+                self.iconFadeAnimation = nil
+                self.iconAreaHeightConstraint?.constant = self.iconAreaHeight
+                self.currentIconStripAlpha = 1
+                self.currentIconStripScale = 1
+            }
+        }
+    }
+
+    private func scheduleIconLandingReveal(delay: TimeInterval, allowCancelledRestore: Bool = false) {
+        guard showsIconRow, presentationActive, !reducesMotion else { return }
+        iconRevealWorkItem?.cancel()
+        iconRevealWorkItem = nil
+        guard !gestureOrSwipeActive else { return }
+        let scheduledGeneration = generation
+        let item = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.generation == scheduledGeneration,
+                  self.presentationActive,
+                  !self.gestureOrSwipeActive else { return }
+            self.iconRevealWorkItem = nil
+            self.revealLandedIcons(allowCancelledRestore: allowCancelledRestore)
+        }
+        iconRevealWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func revealLandedIcons(allowCancelledRestore: Bool) {
+        guard presentationActive, !gestureOrSwipeActive else { return }
+        guard let currentDestination = displayedDestination else {
+            iconsTuckedForTransition = false
+            cancelledGestureIcons = nil
+            return
+        }
+        let currentSpaceID = currentDestination.spaceID
+        if let landed = pendingLandedIcons, landed.spaceID == currentSpaceID {
+            iconsTuckedForTransition = false
+            pendingLandedIcons = nil
+            cancelledGestureIcons = nil
+            expandAndBloomIcons(landed.icons)
+        } else if allowCancelledRestore,
+                  !gestureDidSwitchDesktop,
+                  let cancelled = cancelledGestureIcons,
+                  cancelled.spaceID == currentSpaceID {
+            if let liveSpaceID = currentSpaceIDProvider?(currentDestination.displayID),
+               liveSpaceID != cancelled.spaceID {
+                cancelledGestureIcons = nil
+                return
+            }
+            iconsTuckedForTransition = false
+            cancelledGestureIcons = nil
+            expandAndBloomIcons(cancelled.icons)
+        } else {
+            iconsTuckedForTransition = false
+            cancelledGestureIcons = nil
+        }
+    }
+
+    private func expandAndBloomIcons(_ icons: [DesktopChangeAppIcon]) {
+        guard !icons.isEmpty else {
+            displayedAppIcons = []
+            iconFadeAnimation?.invalidate()
+            iconFadeAnimation = nil
+            iconBloomWorkItem?.cancel()
+            iconBloomWorkItem = nil
+            appIconStrip?.removeFromSuperview()
+            appIconStrip = nil
+            setIconRowCount(0)
+            syncSettledPanelFrameIfNeeded()
+            return
+        }
+        setAppIcons(icons, crossFade: true, bloomDelay: Self.iconBloomDelay)
+    }
+
+    private static func applyIconStripPresentation(
+        _ strip: NSStackView,
+        alpha: CGFloat,
+        scale: CGFloat
+    ) {
+        strip.alphaValue = alpha
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for view in fadingViews(in: strip) {
+            if let button = view as? DesktopChangeAppIconButton {
+                button.setFadeScale(scale)
+            } else {
+                view.wantsLayer = true
+                if let layer = view.layer {
+                    if abs(scale - 1) < 0.0005 || view.bounds.width <= 0 {
+                        layer.transform = CATransform3DIdentity
+                    } else {
+                        let offsetX = view.bounds.midX - layer.anchorPoint.x * view.bounds.width
+                        let offsetY = view.bounds.midY - layer.anchorPoint.y * view.bounds.height
+                        layer.transform = CATransform3DConcat(
+                            CATransform3DConcat(
+                                CATransform3DMakeTranslation(-offsetX, -offsetY, 0),
+                                CATransform3DMakeScale(scale, scale, 1)
+                            ),
+                            CATransform3DMakeTranslation(offsetX, offsetY, 0)
+                        )
+                    }
+                }
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func animateIconStripIn(_ strip: NSStackView, generation swapGen: Int) {
+        guard let area = appIconArea else { return }
+        area.layoutSubtreeIfNeeded()
+        Self.applyIconStripPresentation(strip, alpha: 0, scale: Self.iconHiddenScale)
+        currentIconStripAlpha = 0
+        currentIconStripScale = Self.iconHiddenScale
+        iconFadeAnimation = EasedAnimation(view: area, duration: Self.iconFadeInDuration, curve: easeOutSine) { [weak self, weak strip] progress, finished in
+            guard let self, let strip,
+                  self.iconSwapGeneration == swapGen,
+                  self.appIconStrip === strip else { return }
+            let alpha = progress
+            let scale = Self.iconHiddenScale + (1 - Self.iconHiddenScale) * progress
+            Self.applyIconStripPresentation(strip, alpha: alpha, scale: scale)
+            self.currentIconStripAlpha = alpha
+            self.currentIconStripScale = scale
+            if finished { self.iconFadeAnimation = nil }
+        }
+    }
+
+    private func setAppIcons(_ icons: [DesktopChangeAppIcon],
+                             crossFade: Bool,
+                             bloomDelay: TimeInterval = 0) {
         let unchanged = icons.map { ObjectIdentifier($0.image) } == displayedAppIcons.map { ObjectIdentifier($0.image) }
             && icons.map(\.processIdentifier) == displayedAppIcons.map(\.processIdentifier)
             && icons.map(\.isCurrent) == displayedAppIcons.map(\.isCurrent)
         displayedAppIcons = icons
         guard let area = appIconArea else { return }
         if unchanged, appIconStrip != nil { return }
+
+        iconFadeAnimation?.invalidate()
+        iconFadeAnimation = nil
+        iconBloomWorkItem?.cancel()
+        iconBloomWorkItem = nil
+        let outgoingAlpha = currentIconStripAlpha
+        let outgoingScale = currentIconStripScale
 
         let (strip, rowCount) = makeAppIconStrip(for: icons)
         area.addSubview(strip)
@@ -1093,37 +2494,89 @@ final class DesktopChangeTooltip: NSObject {
             strip.centerXAnchor.constraint(equalTo: area.centerXAnchor),
             strip.topAnchor.constraint(equalTo: area.topAnchor)
         ])
+        iconSwapGeneration &+= 1
+        let swapGen = iconSwapGeneration
         let outgoing = appIconStrip
         appIconStrip = strip
         // Drop any column still fading out from an earlier switch.
         area.subviews.filter { $0 !== strip && $0 !== outgoing }.forEach { $0.removeFromSuperview() }
-        setIconRowCount(rowCount)
+        let oldRowCount = iconRowCount
+        let shouldDelayShrink = crossFade && !reducesMotion
+            && outgoing != nil && outgoingAlpha > 0.01 && rowCount < oldRowCount
+        setIconRowCount(rowCount, delayShrink: shouldDelayShrink)
+        area.layoutSubtreeIfNeeded()
 
-        guard let outgoing else { return }
-        guard crossFade, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            outgoing.removeFromSuperview()
+        guard crossFade, !reducesMotion else {
+            outgoing?.removeFromSuperview()
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+            Self.applyIconStripPresentation(strip, alpha: 1, scale: 1)
+            currentIconStripAlpha = 1
+            currentIconStripScale = 1
             return
         }
-        // Each column keeps its own layout and fades in place. A snapshot fade
-        // of one changing column would slide the old icons around, and fading
-        // the icons and labels themselves keeps the text's glass vibrancy.
-        // The new icons arrive a little ahead of the old ones leaving, so an
-        // icon on both desktops barely dims.
-        area.layoutSubtreeIfNeeded()
-        let incoming = Self.fadingViews(in: strip)
-        let leaving = Self.fadingViews(in: outgoing)
-        incoming.forEach { $0.alphaValue = 0 }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            incoming.forEach { $0.animator().alphaValue = 1 }
+
+        guard let outgoing else {
+            guard !icons.isEmpty else {
+                currentIconStripAlpha = 1
+                currentIconStripScale = 1
+                return
+            }
+            if bloomDelay > 0 {
+                Self.applyIconStripPresentation(strip, alpha: 0, scale: Self.iconHiddenScale)
+                currentIconStripAlpha = 0
+                currentIconStripScale = Self.iconHiddenScale
+                let item = DispatchWorkItem { [weak self, weak strip] in
+                    guard let self, let strip,
+                          self.iconSwapGeneration == swapGen,
+                          self.appIconStrip === strip else { return }
+                    self.iconBloomWorkItem = nil
+                    self.animateIconStripIn(strip, generation: swapGen)
+                }
+                iconBloomWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + bloomDelay, execute: item)
+            } else {
+                animateIconStripIn(strip, generation: swapGen)
+            }
+            return
         }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            leaving.forEach { $0.animator().alphaValue = 0 }
-        } completionHandler: {
-            Task { @MainActor in outgoing.removeFromSuperview() }
+
+        // Fade and subtly retract the outgoing row before blooming the incoming
+        // row in place (mirroring Mission Control's close button) so icons never
+        // overlap or ghost.
+        Self.applyIconStripPresentation(strip, alpha: 0, scale: Self.iconHiddenScale)
+        guard outgoingAlpha > 0.01 else {
+            outgoing.removeFromSuperview()
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+            if !icons.isEmpty {
+                animateIconStripIn(strip, generation: swapGen)
+            } else {
+                currentIconStripAlpha = 1
+                currentIconStripScale = 1
+            }
+            return
+        }
+
+        let duration = max(0.045, Self.iconFadeOutDuration * Double(outgoingAlpha))
+        iconFadeAnimation = EasedAnimation(view: area, duration: duration, curve: easeOutSine) { [weak self, weak outgoing, weak strip] progress, finished in
+            guard let self, self.iconSwapGeneration == swapGen else { return }
+            let alpha = outgoingAlpha * (1 - progress)
+            let scale = outgoingScale + (Self.iconHiddenScale - outgoingScale) * progress
+            if let outgoing {
+                Self.applyIconStripPresentation(outgoing, alpha: alpha, scale: scale)
+            }
+            self.currentIconStripAlpha = alpha
+            self.currentIconStripScale = scale
+            if finished {
+                outgoing?.removeFromSuperview()
+                self.iconFadeAnimation = nil
+                self.iconAreaHeightConstraint?.constant = self.iconAreaHeight
+                if !icons.isEmpty, let strip, self.appIconStrip === strip {
+                    self.animateIconStripIn(strip, generation: swapGen)
+                } else {
+                    self.currentIconStripAlpha = 1
+                    self.currentIconStripScale = 1
+                }
+            }
         }
     }
 
@@ -1137,8 +2590,7 @@ final class DesktopChangeTooltip: NSObject {
 
     private var pointerIsOverPill: Bool {
         guard let panel = activePanel, panel.isVisible else { return false }
-        return panel.frame.insetBy(dx: Self.glassOverflowInset, dy: Self.glassOverflowInset)
-            .contains(NSEvent.mouseLocation)
+        return restingPillFrame(in: panel).contains(NSEvent.mouseLocation)
     }
 
     private func startFollowingPointer() {
@@ -1193,7 +2645,19 @@ final class DesktopChangeTooltip: NSObject {
     /// the pill shows, such as the one macOS picks as you arrive, it moves to
     /// the front of the row.
     private func frontmostApplicationChanged(_ processIdentifier: pid_t?) {
-        guard presentationActive, let processIdentifier,
+        guard presentationActive, let processIdentifier else { return }
+        if iconsTuckedForTransition || gestureOrSwipeActive {
+            if let landed = pendingLandedIcons,
+               landed.spaceID == displayedDestination?.spaceID,
+               landed.icons.contains(where: { $0.processIdentifier == processIdentifier }) {
+                pendingLandedIcons = (
+                    landed.spaceID,
+                    Self.leadingWithCurrentApp(landed.icons, current: processIdentifier)
+                )
+            }
+            return
+        }
+        guard appIconStrip != nil,
               displayedAppIcons.contains(where: { $0.processIdentifier == processIdentifier }) else { return }
         setAppIcons(Self.leadingWithCurrentApp(displayedAppIcons, current: processIdentifier), crossFade: true)
     }
@@ -1283,7 +2747,7 @@ final class DesktopChangeTooltip: NSObject {
         let grow = Self.dragImageSize / max(iconFrame.width, 1)
         dragGrabOffset = NSPoint(x: (start.x - iconFrame.midX) * grow, y: (start.y - iconFrame.midY) * grow)
 
-        let panel = dragImagePanel ?? makeOverlayPanel(level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1))
+        let panel = dragImagePanel ?? makeOverlayPanel(level: NSWindow.Level(rawValue: Self.overlayWindowLevel.rawValue + 1))
         dragImagePanel = panel
         let imageView = NSImageView(frame: NSRect(x: 0, y: 0, width: Self.dragImageSize, height: Self.dragImageSize))
         imageView.image = button.image
@@ -1291,6 +2755,7 @@ final class DesktopChangeTooltip: NSObject {
         panel.contentView = imageView
         panel.setFrame(dragImageFrame(at: start), display: true)
         panel.alphaValue = 1
+        overlaySpace.attach(windowNumber: panel.windowNumber)
         panel.orderFrontRegardless()
         showCloseTarget()
         BackgroundCursor.allow(true)
@@ -1382,8 +2847,11 @@ final class DesktopChangeTooltip: NSObject {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = reducesMotion ? 0 : 0.15
                 panel.animator().alphaValue = 0
-            } completionHandler: {
-                MainActor.assumeIsolated { panel.orderOut(nil) }
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    panel.orderOut(nil)
+                    self?.releaseDragPanelsIfIdle()
+                }
             }
             return
         }
@@ -1391,6 +2859,7 @@ final class DesktopChangeTooltip: NSObject {
         guard let home = screenFrame(of: button), !reducesMotion else {
             panel.orderOut(nil)
             button.alphaValue = 1
+            releaseDragPanelsIfIdle()
             followPointer()
             return
         }
@@ -1403,6 +2872,7 @@ final class DesktopChangeTooltip: NSObject {
                 guard self?.isDraggingIcon != true else { return }
                 panel.orderOut(nil)
                 button?.alphaValue = 1
+                self?.releaseDragPanelsIfIdle()
                 self?.followPointer()
             }
         }
@@ -1410,7 +2880,7 @@ final class DesktopChangeTooltip: NSObject {
 
     /// Ends a drag at once, as when the pill goes away mid-drag.
     private func cancelIconDrag() {
-        guard isDraggingIcon || dragImagePanel?.isVisible == true || closeTargetPanel?.isVisible == true else { return }
+        guard isDraggingIcon || dragImagePanel != nil || closeTargetPanel != nil else { return }
         if isDraggingIcon {
             NSCursor.arrow.set()
             BackgroundCursor.allow(false)
@@ -1418,16 +2888,15 @@ final class DesktopChangeTooltip: NSObject {
         isDraggingIcon = false
         draggedIconButton?.alphaValue = 1
         draggedIconButton = nil
-        dragImagePanel?.orderOut(nil)
-        closeTargetPanel?.orderOut(nil)
         closeTargetShowing = false
         stopCloseTargetLink()
+        releaseDragPanelsIfIdle()
     }
 
     private func showCloseTarget() {
         guard !closeTargetShowing, let pill = activePanel else { return }
         closeTargetShowing = true
-        let pillFrame = pill.frame.insetBy(dx: Self.glassOverflowInset, dy: Self.glassOverflowInset)
+        let pillFrame = restingPillFrame(in: pill)
         let diameter = Self.closeTargetDiameter
         // Centered under the pill, with room above it to grow.
         closeTargetCenter = NSPoint(
@@ -1448,7 +2917,7 @@ final class DesktopChangeTooltip: NSObject {
         if let existing = closeTargetPanel {
             panel = existing
         } else {
-            panel = makeOverlayPanel(level: .statusBar)
+            panel = makeOverlayPanel(level: Self.overlayWindowLevel)
             let container = NSView(frame: NSRect(x: 0, y: 0, width: canvas, height: canvas))
             let view = DesktopChangeCloseTargetView(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
             container.addSubview(view)
@@ -1460,6 +2929,7 @@ final class DesktopChangeTooltip: NSObject {
         panel.setFrame(panelFrame, display: false)
         closeTargetView?.frame = closeTargetFrame(diameter: diameter)
         panel.alphaValue = reducesMotion ? 1 : 0
+        overlaySpace.attach(windowNumber: panel.windowNumber)
         // Beneath the pill, so it comes out from behind it.
         panel.order(.below, relativeTo: pill.windowNumber)
         if !panel.isVisible { panel.orderFrontRegardless() }
@@ -1547,6 +3017,7 @@ final class DesktopChangeTooltip: NSObject {
         guard !reducesMotion else {
             panel.orderOut(nil)
             stopCloseTargetLink()
+            releaseDragPanelsIfIdle()
             return
         }
         NSAnimationContext.runAnimationGroup { context in
@@ -1557,6 +3028,7 @@ final class DesktopChangeTooltip: NSObject {
                 guard self?.closeTargetShowing != true else { return }
                 panel.orderOut(nil)
                 self?.stopCloseTargetLink()
+                self?.releaseDragPanelsIfIdle()
             }
         }
     }
@@ -1723,94 +3195,368 @@ final class DesktopChangeTooltip: NSObject {
         return (strip, rowCounts.count)
     }
 
-    private func setIconRowCount(_ count: Int) {
+    private func setIconRowCount(_ count: Int, delayShrink: Bool = false) {
         guard showsIconRow, count != iconRowCount else { return }
         iconRowCount = count
-        iconAreaHeightConstraint?.constant = iconAreaHeight
+        if !delayShrink {
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+        }
         if let displayedDestination {
-            resizePanel(toContentWidth: contentWidth, destination: displayedDestination)
+            resizePanel(toContentWidth: contentWidth, destination: displayedDestination, delayHeight: delayShrink)
         }
     }
 
-    private func resizePanel(toContentWidth newWidth: CGFloat, destination: DesktopChangeDestination) {
-        contentWidth = newWidth
-        guard let panel = activePanel else { return }
-        if #available(macOS 26.0, *), let glass = pillSurface as? NSGlassEffectView {
-            glass.cornerRadius = Self.cornerRadius(forHeight: currentPillHeight)
+    private func syncSettledPanelFrameIfNeeded() {
+        guard presentationActive, !iconsTuckedForTransition, motionDriver == nil,
+              let panel = activePanel, let destination = displayedDestination else { return }
+        let expected = panelFrame(for: contentWidth, destination: destination)
+        if panel.frame != expected {
+            panel.setFrame(expected, display: true)
+            applyMotionLayout()
         }
-        let newFrame = panelFrame(for: newWidth, destination: destination)
-        resizeAnimation?.invalidate()
-        resizeAnimation = nil
-        guard newFrame != panel.frame else { return }
+    }
+
+    private func resizePanel(toContentWidth newWidth: CGFloat,
+                             destination: DesktopChangeDestination,
+                             delayHeight: Bool = false) {
+        contentWidth = newWidth
+        contentContainerWidthConstraint?.constant = newWidth - Self.pillLeadingPadding - Self.pillTrailingPadding
+        guard let panel = activePanel else { return }
+        let targetHeight = currentPillHeight
+        let targetFrame = panelFrame(for: newWidth, destination: destination)
         let shouldAnimate = presentationActive && panel.isVisible
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard shouldAnimate, let view = panel.contentView else {
-            panel.setFrame(newFrame, display: true)
+        guard shouldAnimate else {
+            sizeDelayRemaining = 0
+            pillWidthSpring = SpringScalar(
+                value: newWidth,
+                stiffness: Self.sizeSpringStiffness,
+                damping: Self.sizeSpringDamping
+            )
+            pillHeightSpring = SpringScalar(
+                value: targetHeight,
+                stiffness: Self.sizeSpringStiffness,
+                damping: Self.sizeSpringDamping
+            )
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+            if #available(macOS 26.0, *), let glass = pillSurface as? DesktopPillGlassSurfaceView {
+                glass.cornerRadius = Self.cornerRadius(forHeight: targetHeight)
+            }
+            if panel.frame != targetFrame {
+                panel.setFrame(targetFrame, display: true)
+            }
+            applyMotionLayout()
             return
         }
-        // Step the window once per display refresh, like the Desktop Manager
-        // menu, keeping the top edge and center fixed. The content is pinned to
-        // the top, so only the bottom edge moves as icon rows come and go.
-        let start = panel.frame
-        let scale = panel.backingScaleFactor
-        func pixel(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
-        func mix(_ from: CGFloat, _ to: CGFloat, _ progress: CGFloat) -> CGFloat { from + (to - from) * progress }
-        resizeAnimation = EasedAnimation(view: view, duration: 0.22, curve: easeInEaseOut) { [weak self, weak panel] progress, finished in
-            guard let panel else { return }
-            let width = pixel(mix(start.width, newFrame.width, progress))
-            let height = pixel(mix(start.height, newFrame.height, progress))
-            let top = pixel(mix(start.maxY, newFrame.maxY, progress))
-            let x = pixel(mix(start.midX, newFrame.midX, progress) - width / 2)
-            panel.setFrame(finished ? newFrame : NSRect(x: x, y: top - height, width: width, height: height),
-                           display: true)
-            if finished { self?.resizeAnimation = nil }
+        if abs(glideScale.value - 1) > 0.0005 {
+            glideScale.snapToTarget()
+        }
+        // Expand the transparent canvas at most once before animating so the
+        // visible pill never resizes its NSWindow frame per tick.
+        let enclosingWidth = max(pillWidthSpring.value, newWidth)
+        let enclosingHeight = max(pillHeightSpring.value, targetHeight)
+        let enclosingFrame = panelFrame(
+            forPillWidth: enclosingWidth,
+            pillHeight: enclosingHeight,
+            destination: destination
+        )
+        if enclosingFrame.width > panel.frame.width
+            || enclosingFrame.height > panel.frame.height
+            || enclosingFrame.maxY != panel.frame.maxY {
+            panel.setFrame(enclosingFrame, display: false)
+            applyMotionLayout()
+        }
+
+        let heightTargetChanged = abs(pillHeightSpring.target - targetHeight) > 0.5
+        pillWidthSpring.stiffness = Self.sizeSpringStiffness
+        pillWidthSpring.damping = Self.sizeSpringDamping
+        pillWidthSpring.target = newWidth
+        pillHeightSpring.stiffness = Self.sizeSpringStiffness
+        pillHeightSpring.damping = Self.sizeSpringDamping
+        pillHeightSpring.target = targetHeight
+        if delayHeight && targetHeight < pillHeightSpring.value {
+            sizeDelayRemaining = Self.shrinkHeightDelay
+        } else if heightTargetChanged && targetHeight > pillHeightSpring.value {
+            sizeDelayRemaining = 0
+        }
+
+        if !pillWidthSpring.isSettled || !pillHeightSpring.isSettled || sizeDelayRemaining > 0 {
+            startMotionDriverIfNeeded()
+        } else if !iconsTuckedForTransition && panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+            applyMotionLayout()
         }
     }
 
-    /// Eases the pill in, settling a few points down into place under the
-    /// menu bar. One still fading out comes straight back instead.
-    private func reveal(_ panel: NSPanel) {
+    private func applyBoundaryBounceImpulse(direction: DesktopChangeDirection) {
+        guard direction != .none else { return }
+        glideX.stiffness = 185
+        glideX.damping = 14
+        glideX.target = 0
+        glideX.velocity = min(max(glideX.velocity + direction.sign * Self.boundaryReboundVelocity, -540), 540)
+        carouselTitleView?.applyBoundaryBump(direction: direction)
+        startMotionDriverIfNeeded()
+    }
+
+    private func stopMotionDriver(snapToRest: Bool) {
+        motionDriver?.invalidate()
+        motionDriver = nil
+        exitLiftDelayRemaining = 0
+        sizeDelayRemaining = 0
+        if snapToRest {
+            morphProgress = SpringScalar(value: 1, stiffness: Self.morphStiffness, damping: Self.morphDamping)
+            pillWidthSpring = SpringScalar(
+                value: contentWidth,
+                stiffness: Self.sizeSpringStiffness,
+                damping: Self.sizeSpringDamping
+            )
+            pillHeightSpring = SpringScalar(
+                value: currentPillHeight,
+                stiffness: Self.sizeSpringStiffness,
+                damping: Self.sizeSpringDamping
+            )
+            iconAreaHeightConstraint?.constant = iconAreaHeight
+            if let panel = activePanel, let destination = displayedDestination {
+                let expected = panelFrame(for: contentWidth, destination: destination)
+                if panel.frame != expected {
+                    panel.setFrame(expected, display: true)
+                }
+            }
+            glideX = SpringScalar(value: 0, stiffness: 150, damping: 21)
+            glideY = SpringScalar(value: 0, stiffness: Self.retractLiftStiffness, damping: Self.retractLiftDamping)
+            glideScale = SpringScalar(value: 1, stiffness: 150, damping: 21)
+            contentContainerView?.alphaValue = 1
+            carouselTitleView?.snapToRest()
+            applyMotionLayout()
+        }
+    }
+
+    private func applyMotionLayout() {
+        guard let panel = activePanel, let container = panel.contentView, let surface = pillSurface else { return }
+        let baseRect = Self.pillRect(inPanelBounds: container.bounds)
+        let baseWidth = pillWidthSpring.value > 0 ? pillWidthSpring.value : baseRect.width
+        let baseHeight = pillHeightSpring.value > 0 ? pillHeightSpring.value : baseRect.height
+        guard baseWidth > 0, baseHeight > 0 else { return }
+        let scale = max(panel.backingScaleFactor, 1)
+        func pixel(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+        let clampedX = min(max(glideX.value, -Self.maxHorizontalExcursion), Self.maxHorizontalExcursion)
+        let clampedY = min(max(glideY.value, -8), Self.topCanvasInset - 2)
+        let progress = max(0, morphProgress.value)
+        let w = pixel(max(Self.orbSize, min(container.bounds.width - 16,
+                                            Self.orbSize + (baseWidth - Self.orbSize) * progress)))
+        let h = pixel(max(Self.orbSize, min(container.bounds.height - 12,
+                                            Self.orbSize + (baseHeight - Self.orbSize) * progress)))
+        let anchorTopY = container.bounds.maxY - Self.topCanvasInset
+        let targetFrame = NSRect(
+            x: pixel(container.bounds.midX - w / 2 + clampedX),
+            y: pixel(anchorTopY - h + clampedY),
+            width: w,
+            height: h
+        )
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let currentScale = glideScale.value
+        let needsScale = abs(currentScale - 1) > 0.0005
+        if surface.frame != targetFrame {
+            if let layer = surface.layer, !CATransform3DIsIdentity(layer.transform) {
+                layer.transform = CATransform3DIdentity
+            }
+            surface.frame = targetFrame
+        }
+        if #available(macOS 26.0, *), let glass = surface as? DesktopPillGlassSurfaceView {
+            let radius = Self.cornerRadius(forHeight: h)
+            if abs(glass.cornerRadius - radius) > 0.05 {
+                glass.cornerRadius = radius
+            }
+        }
+        if let layer = surface.layer {
+            if needsScale {
+                let offsetX = surface.bounds.midX - layer.anchorPoint.x * surface.bounds.width
+                let offsetY = surface.bounds.midY - layer.anchorPoint.y * surface.bounds.height
+                layer.transform = CATransform3DConcat(
+                    CATransform3DConcat(
+                        CATransform3DMakeTranslation(-offsetX, -offsetY, 0),
+                        CATransform3DMakeScale(currentScale, currentScale, 1)
+                    ),
+                    CATransform3DMakeTranslation(offsetX, offsetY, 0)
+                )
+            } else if !CATransform3DIsIdentity(layer.transform) {
+                layer.transform = CATransform3DIdentity
+            }
+        }
+        CATransaction.commit()
+    }
+
+    private func startMotionDriverIfNeeded() {
+        guard let container = activePanel?.contentView else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            stopMotionDriver(snapToRest: true)
+            return
+        }
+        guard motionDriver == nil else { return }
+        motionDriver = DisplayLinkDriver(view: container) { [weak self] dt in
+            guard let self else { return false }
+            self.morphProgress.step(dt: dt)
+            self.pillWidthSpring.step(dt: dt)
+            if self.sizeDelayRemaining > 0 {
+                self.sizeDelayRemaining = max(0, self.sizeDelayRemaining - dt)
+            } else {
+                self.pillHeightSpring.step(dt: dt)
+            }
+            self.glideX.step(dt: dt)
+            if self.exitLiftDelayRemaining > 0 {
+                self.exitLiftDelayRemaining = max(0, self.exitLiftDelayRemaining - dt)
+            } else {
+                self.glideY.step(dt: dt)
+            }
+            self.glideScale.step(dt: dt)
+            self.carouselTitleView?.stepAnimation(dt: dt)
+            self.glideX.value = min(max(self.glideX.value, -Self.maxHorizontalExcursion), Self.maxHorizontalExcursion)
+            let settled = self.morphProgress.isScaleSettled
+                && self.sizeDelayRemaining <= 0
+                && self.pillWidthSpring.isSettled
+                && self.pillHeightSpring.isSettled
+                && self.glideX.isSettled
+                && self.exitLiftDelayRemaining <= 0
+                && self.glideY.isSettled
+                && self.glideScale.isScaleSettled
+                && (self.carouselTitleView?.isSettled ?? true)
+            if settled {
+                self.morphProgress.snapToTarget()
+                self.pillWidthSpring.snapToTarget()
+                self.pillHeightSpring.snapToTarget()
+                self.iconAreaHeightConstraint?.constant = self.iconAreaHeight
+                self.glideX.snapToTarget()
+                self.glideY.snapToTarget()
+                self.glideScale.snapToTarget()
+                self.carouselTitleView?.snapToRest()
+                self.motionDriver = nil
+                if self.presentationActive && !self.iconsTuckedForTransition {
+                    self.syncSettledPanelFrameIfNeeded()
+                }
+                self.applyMotionLayout()
+                return false
+            }
+            self.applyMotionLayout()
+            return true
+        }
+    }
+
+    /// Glides the pill in along the swipe direction using spring physics, or
+    /// re-expands smoothly when caught mid-collapse.
+    private func reveal(_ panel: NSPanel,
+                        direction: DesktopChangeDirection,
+                        isBoundaryBounce: Bool) {
+        exitFadeWorkItem?.cancel()
+        exitFadeWorkItem = nil
+        exitLiftDelayRemaining = 0
+        let enterPreviousNumber = pendingEnterPreviousNumber
+        pendingEnterPreviousNumber = nil
         restoreToEveryDesktop(panel)
+        overlaySpace.attach(windowNumber: panel.windowNumber)
         // Leaving full screen can still take it off the other desktops just
         // after it shows, so look once more as it settles.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak panel] in
             guard let self, let panel, self.presentationActive, panel === self.activePanel else { return }
             self.restoreToEveryDesktop(panel)
+            self.overlaySpace.attach(windowNumber: panel.windowNumber)
         }
         startFollowingPointer()
         let fadingOut = panel.isVisible && panel.alphaValue > 0
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            stopMotionDriver(snapToRest: true)
+            carouselTitleView?.snapToRest()
+            contentContainerView?.alphaValue = 1
             panel.alphaValue = 1
             panel.orderFrontRegardless()
             return
         }
         if !fadingOut {
             panel.alphaValue = 0
-            let target = panel.frame
-            panel.setFrame(target.offsetBy(dx: 0, dy: Self.revealDrop), display: false)
-            panel.orderFrontRegardless()
-            if let view = panel.contentView {
-                // A resize starting meanwhile takes over from wherever it is.
-                resizeAnimation?.invalidate()
-                let scale = panel.backingScaleFactor
-                resizeAnimation = EasedAnimation(view: view, duration: Self.revealDuration,
-                                                 curve: easeOutCubic) { [weak self, weak panel] progress, finished in
-                    guard let panel else { return }
-                    let y = ((target.minY + Self.revealDrop * (1 - progress)) * scale).rounded() / scale
-                    panel.setFrame(finished ? target : NSRect(x: target.minX, y: y, width: target.width,
-                                                              height: target.height), display: true)
-                    if finished { self?.resizeAnimation = nil }
-                }
+            contentContainerView?.alphaValue = 1
+            morphProgress = SpringScalar(
+                value: 1,
+                target: 1,
+                stiffness: Self.morphStiffness,
+                damping: Self.morphDamping
+            )
+            if isBoundaryBounce && direction != .none {
+                glideX = SpringScalar(
+                    value: 0,
+                    target: 0,
+                    velocity: direction.sign * Self.boundaryReboundVelocity,
+                    stiffness: 185,
+                    damping: 14
+                )
+                carouselTitleView?.applyBoundaryBump(direction: direction)
             } else {
-                panel.setFrame(target, display: true)
+                glideX = SpringScalar(
+                    value: direction == .none ? 0 : direction.sign * Self.enterHorizontalOffset,
+                    target: 0,
+                    stiffness: 150,
+                    damping: 21
+                )
+                if direction != .none,
+                   let fromNumber = enterPreviousNumber,
+                   let carousel = carouselTitleView,
+                   !carousel.isHidden,
+                   let parts = displayedDestination.flatMap({ DesktopTitleParts.parse(formatLabels(for: $0).title) }),
+                   fromNumber != parts.number {
+                    carousel.animateTransition(
+                        from: fromNumber,
+                        to: parts,
+                        direction: direction,
+                        animateSuffixChange: false,
+                        delay: Self.enterDigitSlideDelay
+                    )
+                }
+            }
+            glideY = SpringScalar(
+                value: direction == .none ? Self.expandLiftOffset : Self.enterVerticalOffset,
+                target: 0,
+                stiffness: 150,
+                damping: 21
+            )
+            glideScale = SpringScalar(
+                value: Self.enterInitialScale,
+                target: 1,
+                stiffness: 150,
+                damping: 21
+            )
+            applyMotionLayout()
+            panel.orderFrontRegardless()
+            startMotionDriverIfNeeded()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = isBoundaryBounce ? Self.boundaryEnterFadeDuration : Self.enterFadeDuration
+                context.timingFunction = easeOutCubicTiming
+                panel.animator().alphaValue = 1
             }
         } else {
+            morphProgress.stiffness = Self.morphStiffness
+            morphProgress.damping = Self.morphDamping
+            morphProgress.target = 1
+            glideY.stiffness = Self.morphStiffness
+            glideY.damping = Self.morphDamping
+            glideY.target = 0
+            glideScale.target = 1
+            if isBoundaryBounce && direction != .none {
+                applyBoundaryBounceImpulse(direction: direction)
+            }
             panel.orderFrontRegardless()
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Self.revealDuration
-            context.timingFunction = easeOutCubicTiming
-            panel.animator().alphaValue = 1
+            startMotionDriverIfNeeded()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = easeOutCubicTiming
+                panel.animator().alphaValue = 1
+            }
+            if let contentContainerView {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    context.timingFunction = easeOutCubicTiming
+                    contentContainerView.animator().alphaValue = 1
+                }
+            }
         }
     }
 }

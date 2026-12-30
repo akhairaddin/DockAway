@@ -23,7 +23,16 @@ final class QuickLookCopyOrientationManager {
         let tiff: Data
     }
 
+    private var isEnabled = false
+    private var isSuspended = false
+    private var isActive: Bool { isEnabled && !isSuspended }
     private var timer: Timer?
+    private var frontmostObserverToken: UUID?
+    private var finderObserver: AXObserver?
+    private var finderObservedPID: pid_t = 0
+    private var finderObserverHealthy = false
+    private var finderOwnsFrontmostUI = false
+    private var quickLookCurrentlyVisible = false
     private var lastPasteboardChangeCount = NSPasteboard.general.changeCount
     private var quickLookWasVisibleUntil = Date.distantPast
     private var previewedFileURL: URL?
@@ -36,14 +45,37 @@ final class QuickLookCopyOrientationManager {
     private var correctionGeneration: UInt = 0
     private var isWritingPasteboard = false
 
+    isolated deinit {
+        stop()
+    }
+
     func setEnabled(_ enabled: Bool) {
-        enabled ? start() : stop()
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        if isActive { start() } else { stopMonitoring() }
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
+        isSuspended = suspended
+        if isActive { start() } else { stopMonitoring() }
     }
 
     func stop() {
+        isEnabled = false
+        stopMonitoring()
+    }
+
+    private func stopMonitoring() {
         correctionGeneration &+= 1
-        timer?.invalidate()
-        timer = nil
+        stopPasteboardTimer()
+        removeFinderObserver()
+        if let token = frontmostObserverToken {
+            FrontmostAppTracker.shared.removeObserver(token)
+            frontmostObserverToken = nil
+        }
+        finderOwnsFrontmostUI = false
+        quickLookCurrentlyVisible = false
         quickLookWasVisibleUntil = .distantPast
         previewedFileURL = nil
         nextQuickLookSampleAt = 0
@@ -53,8 +85,60 @@ final class QuickLookCopyOrientationManager {
     }
 
     private func start() {
-        guard timer == nil else { return }
+        guard frontmostObserverToken == nil else {
+            handleFrontmostAppChanged(FrontmostAppTracker.shared.frontmostApplication)
+            return
+        }
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        frontmostObserverToken = FrontmostAppTracker.shared.addObserver { [weak self] app in
+            self?.handleFrontmostAppChanged(app)
+        }
+        handleFrontmostAppChanged(FrontmostAppTracker.shared.frontmostApplication)
+    }
+
+    private static func isFinderOrQuickLook(_ bundleIdentifier: String?) -> Bool {
+        bundleIdentifier == "com.apple.finder"
+            || bundleIdentifier == "com.apple.quicklook.QuickLookUIService"
+    }
+
+    private func handleFrontmostAppChanged(_ app: NSRunningApplication?) {
+        guard isActive else { return }
+        let bundleID = app?.bundleIdentifier
+        let ownsUI = Self.isFinderOrQuickLook(bundleID)
+        let wasOwningUI = finderOwnsFrontmostUI
+        finderOwnsFrontmostUI = ownsUI
+
+        if ownsUI {
+            if !wasOwningUI && Date() > quickLookWasVisibleUntil {
+                lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            }
+            if bundleID == "com.apple.finder", let pid = app?.processIdentifier {
+                installFinderObserverIfNeeded(for: pid)
+            } else {
+                removeFinderObserver()
+            }
+            ensurePasteboardTimerRunning()
+            sampleQuickLookVisibility(now: ProcessInfo.processInfo.systemUptime, force: true)
+        } else {
+            removeFinderObserver()
+            if wasOwningUI {
+                if quickLookCurrentlyVisible {
+                    quickLookCurrentlyVisible = false
+                    quickLookWasVisibleUntil = Date().addingTimeInterval(2)
+                }
+                // Catch an instant Cmd+C -> Cmd+Tab before disarming the timer.
+                checkPasteboardChange()
+            }
+            if Date() <= quickLookWasVisibleUntil {
+                ensurePasteboardTimerRunning()
+            } else {
+                stopPasteboardTimer()
+            }
+        }
+    }
+
+    private func ensurePasteboardTimerRunning() {
+        guard isActive, timer == nil else { return }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.pollPasteboard()
@@ -65,15 +149,89 @@ final class QuickLookCopyOrientationManager {
         RunLoop.main.add(timer, forMode: .default)
     }
 
-    private func pollPasteboard() {
-        let frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let finderOwnsFrontmostUI = frontmostBundleIdentifier == "com.apple.finder"
-            || frontmostBundleIdentifier == "com.apple.quicklook.QuickLookUIService"
-        let now = ProcessInfo.processInfo.systemUptime
-        if finderOwnsFrontmostUI, now >= nextQuickLookSampleAt {
-            sampleQuickLookVisibility(now: now)
-        }
+    private func stopPasteboardTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
 
+    private func installFinderObserverIfNeeded(for pid: pid_t) {
+        guard pid > 0 else {
+            removeFinderObserver()
+            return
+        }
+        if finderObserver != nil && finderObservedPID == pid && finderObserverHealthy {
+            return
+        }
+        removeFinderObserver()
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let manager = Unmanaged<QuickLookCopyOrientationManager>.fromOpaque(refcon).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                manager.handleFinderAXEvent()
+            }
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else {
+            return
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let createdStatus = AXObserverAddNotification(
+            observer, appElement, kAXWindowCreatedNotification as CFString, refcon
+        )
+        let focusedStatus = AXObserverAddNotification(
+            observer, appElement, kAXFocusedWindowChangedNotification as CFString, refcon
+        )
+        _ = AXObserverAddNotification(
+            observer, appElement, kAXUIElementDestroyedNotification as CFString, refcon
+        )
+        guard createdStatus == .success && focusedStatus == .success else {
+            return
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        finderObserver = observer
+        finderObservedPID = pid
+        finderObserverHealthy = true
+    }
+
+    private func removeFinderObserver() {
+        if let observer = finderObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            if finderObservedPID > 0 {
+                let appElement = AXUIElementCreateApplication(finderObservedPID)
+                AXObserverRemoveNotification(observer, appElement, kAXWindowCreatedNotification as CFString)
+                AXObserverRemoveNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString)
+                AXObserverRemoveNotification(observer, appElement, kAXUIElementDestroyedNotification as CFString)
+            }
+        }
+        finderObserver = nil
+        finderObservedPID = 0
+        finderObserverHealthy = false
+    }
+
+    private func handleFinderAXEvent() {
+        guard isActive, finderOwnsFrontmostUI else { return }
+        sampleQuickLookVisibility(now: ProcessInfo.processInfo.systemUptime, force: true)
+    }
+
+    private func pollPasteboard() {
+        guard isActive else {
+            stopPasteboardTimer()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if finderOwnsFrontmostUI {
+            if !finderObserverHealthy && now >= nextQuickLookSampleAt {
+                sampleQuickLookVisibility(now: now, force: false)
+            }
+        } else if Date() > quickLookWasVisibleUntil {
+            stopPasteboardTimer()
+            return
+        }
+        checkPasteboardChange()
+    }
+
+    private func checkPasteboardChange() {
         let pasteboard = NSPasteboard.general
         let changeCount = pasteboard.changeCount
         guard changeCount != lastPasteboardChangeCount else { return }
@@ -91,18 +249,28 @@ final class QuickLookCopyOrientationManager {
         let generation = correctionGeneration
         let copiedAt = Date()
         let wasRecentlyVisible = copiedAt <= quickLookWasVisibleUntil
+        let confirmedVisible = quickLookCurrentlyVisible
+        let cachedPreviewURL = previewedFileURL
         probeQueue.async { [weak self] in
             let visible = Self.finderQuickLookIsVisible()
             // The file is only needed while the copy can still be Quick Look's.
             let selectedURL = visible || wasRecentlyVisible ? Self.finderSelectedImageURL() : nil
+            let candidateURL = selectedURL ?? cachedPreviewURL
+            let candidateIsUpright = visible && confirmedVisible
+                && candidateURL.map { Self.isUpright(CopySource(url: $0, data: nil)) } == true
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.timer != nil, self.correctionGeneration == generation,
+                    guard let self, self.isActive, self.correctionGeneration == generation,
                           NSPasteboard.general.changeCount == changeCount else { return }
                     if visible {
+                        self.quickLookCurrentlyVisible = true
                         self.quickLookWasVisibleUntil = Date().addingTimeInterval(2)
                         if let selectedURL { self.previewedFileURL = selectedURL }
+                    } else if self.quickLookCurrentlyVisible {
+                        self.quickLookCurrentlyVisible = false
+                        self.previewedFileURL = nil
                     }
+                    guard !candidateIsUpright else { return }
                     guard !self.isWritingPasteboard,
                           copiedAt <= self.quickLookWasVisibleUntil,
                           let source = Self.copySource(
@@ -125,7 +293,7 @@ final class QuickLookCopyOrientationManager {
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
                 MainActor.assumeIsolated {
                     guard let self,
-                          self.timer != nil,
+                          self.isActive,
                           self.correctionGeneration == generation,
                           NSPasteboard.general.changeCount == changeCount else { return }
                     self.write(corrected)
@@ -136,13 +304,10 @@ final class QuickLookCopyOrientationManager {
     }
 
     /// Quick Look visibility costs Accessibility IPC into Finder, which can
-    /// stall while Finder is busy, so it's sampled off the main thread and
-    /// less often than the pasteboard. The 2 s grace window, which keeps a
-    /// copy associated with Quick Look if the panel dismisses as the
-    /// pasteboard owner publishes its promised data, spans the gaps. The
-    /// previewed file, a deeper search, is looked up at most once a second;
-    /// a copy looks it up again anyway.
-    private func sampleQuickLookVisibility(now: TimeInterval) {
+    /// stall while Finder is busy, so it's sampled off the main thread on
+    /// Finder AX notifications (or every 0.5 s only if AXObserver setup fails).
+    private func sampleQuickLookVisibility(now: TimeInterval, force: Bool) {
+        if !force && now < nextQuickLookSampleAt { return }
         nextQuickLookSampleAt = now + Self.quickLookSampleInterval
         guard !sampleInFlight else { return }
         sampleInFlight = true
@@ -154,18 +319,25 @@ final class QuickLookCopyOrientationManager {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.sampleInFlight = false
-                    guard self.timer != nil else { return }
+                    guard self.isActive else { return }
                     if visible {
-                        if Date() > self.quickLookWasVisibleUntil {
+                        if !self.quickLookCurrentlyVisible && Date() > self.quickLookWasVisibleUntil {
                             dockAwayDebugLog("Finder Quick Look preview detected")
                         }
+                        self.quickLookCurrentlyVisible = true
                         self.quickLookWasVisibleUntil = Date().addingTimeInterval(2)
                         if wantsFileURL {
                             self.previewedFileURL = url
                             self.nextPreviewedFileLookupAt = ProcessInfo.processInfo.systemUptime + 1
                         }
-                    } else if Date() > self.quickLookWasVisibleUntil {
-                        self.previewedFileURL = nil
+                    } else {
+                        if self.quickLookCurrentlyVisible {
+                            self.quickLookCurrentlyVisible = false
+                            self.quickLookWasVisibleUntil = Date().addingTimeInterval(2)
+                        }
+                        if Date() > self.quickLookWasVisibleUntil {
+                            self.previewedFileURL = nil
+                        }
                     }
                 }
             }
@@ -183,8 +355,12 @@ final class QuickLookCopyOrientationManager {
         pasteboard.writeObjects([item])
         lastPasteboardChangeCount = pasteboard.changeCount
         isWritingPasteboard = false
+        quickLookCurrentlyVisible = false
         quickLookWasVisibleUntil = .distantPast
         previewedFileURL = nil
+        if !finderOwnsFrontmostUI {
+            stopPasteboardTimer()
+        }
     }
 
     static func copySource(
@@ -264,49 +440,53 @@ final class QuickLookCopyOrientationManager {
     nonisolated static func correctedRepresentations(
         from source: CopySource
     ) -> CorrectedRepresentations? {
-        let imageSource: CGImageSource?
-        if let url = source.url {
-            imageSource = self.imageSource(at: url)
-        } else if let data = source.data {
-            imageSource = self.imageSource(from: data)
-        } else {
-            return nil
-        }
+        autoreleasepool {
+            let imageSource: CGImageSource?
+            if let url = source.url {
+                imageSource = self.imageSource(at: url)
+            } else if let data = source.data {
+                imageSource = self.imageSource(from: data)
+            } else {
+                return nil
+            }
 
-        guard let imageSource, CGImageSourceGetCount(imageSource) > 0 else { return nil }
-        if let copiedData = source.copiedImageData {
-            guard let copiedSource = self.imageSource(from: copiedData),
-                  rawPixelsMatch(imageSource, copiedSource) else { return nil }
-        }
-        guard
-              let rawImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
-            return nil
-        }
+            guard let imageSource, CGImageSourceGetCount(imageSource) > 0 else { return nil }
+            let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil)
+                as? [CFString: Any]
+            let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+            guard (1...8).contains(orientation) else { return nil }
+            if let copiedData = source.copiedImageData {
+                guard let copiedSource = self.imageSource(from: copiedData),
+                      rawPixelsMatch(imageSource, copiedSource) else { return nil }
+            }
+            guard
+                  let rawImage = CGImageSourceCreateImageAtIndex(imageSource, 0, [
+                    kCGImageSourceShouldCache: false
+                  ] as CFDictionary) else {
+                return nil
+            }
 
-        let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil)
-            as? [CFString: Any]
-        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
-        guard (1...8).contains(orientation) else { return nil }
-        let orientedImage = CIImage(cgImage: rawImage).oriented(forExifOrientation: orientation)
-        let extent = orientedImage.extent.integral
-        guard !extent.isEmpty,
-              extent.origin.x.isFinite,
-              extent.origin.y.isFinite,
-              extent.width.isFinite,
-              extent.height.isFinite else { return nil }
+            let orientedImage = CIImage(cgImage: rawImage).oriented(forExifOrientation: orientation)
+            let extent = orientedImage.extent.integral
+            guard !extent.isEmpty,
+                  extent.origin.x.isFinite,
+                  extent.origin.y.isFinite,
+                  extent.width.isFinite,
+                  extent.height.isFinite else { return nil }
 
-        let translatedImage = orientedImage.transformed(by: CGAffineTransform(
-            translationX: -extent.minX,
-            y: -extent.minY
-        ))
-        let outputBounds = CGRect(origin: .zero, size: extent.size)
-        let context = CIContext(options: [.cacheIntermediates: false])
-        guard let renderedImage = context.createCGImage(translatedImage, from: outputBounds),
-              let png = encodedData(from: renderedImage, type: UTType.png.identifier),
-              let tiff = encodedData(from: renderedImage, type: UTType.tiff.identifier) else {
-            return nil
+            let translatedImage = orientedImage.transformed(by: CGAffineTransform(
+                translationX: -extent.minX,
+                y: -extent.minY
+            ))
+            let outputBounds = CGRect(origin: .zero, size: extent.size)
+            let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+            guard let renderedImage = context.createCGImage(translatedImage, from: outputBounds),
+                  let png = encodedData(from: renderedImage, type: UTType.png.identifier),
+                  let tiff = encodedData(from: renderedImage, type: UTType.tiff.identifier) else {
+                return nil
+            }
+            return CorrectedRepresentations(png: png, tiff: tiff)
         }
-        return CorrectedRepresentations(png: png, tiff: tiff)
     }
 
     private nonisolated static func rawPixelsMatch(
@@ -329,24 +509,26 @@ final class QuickLookCopyOrientationManager {
             return false
         }
         func fingerprint(_ source: CGImageSource) -> [UInt8]? {
-            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: false,
-                kCGImageSourceThumbnailMaxPixelSize: 48
-            ] as CFDictionary),
-                  let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-            var pixels = [UInt8](repeating: 0, count: 48 * 48 * 4)
-            let rendered = pixels.withUnsafeMutableBytes { storage -> Bool in
-                guard let context = CGContext(data: storage.baseAddress,
-                    width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 48 * 4,
-                    space: colorSpace,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-                    return false
+            autoreleasepool {
+                guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: false,
+                    kCGImageSourceThumbnailMaxPixelSize: 48
+                ] as CFDictionary),
+                      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+                var pixels = [UInt8](repeating: 0, count: 48 * 48 * 4)
+                let rendered = pixels.withUnsafeMutableBytes { storage -> Bool in
+                    guard let context = CGContext(data: storage.baseAddress,
+                        width: 48, height: 48, bitsPerComponent: 8, bytesPerRow: 48 * 4,
+                        space: colorSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                        return false
+                    }
+                    context.draw(thumbnail, in: CGRect(x: 0, y: 0, width: 48, height: 48))
+                    return true
                 }
-                context.draw(thumbnail, in: CGRect(x: 0, y: 0, width: 48, height: 48))
-                return true
+                return rendered ? pixels : nil
             }
-            return rendered ? pixels : nil
         }
         guard let first = fingerprint(original), let second = fingerprint(copied) else {
             return false

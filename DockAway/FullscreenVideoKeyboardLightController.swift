@@ -50,6 +50,7 @@ struct FullscreenVideoDecision {
 @MainActor
 final class FullscreenVideoKeyboardLightController {
     static let preferenceKey = "keyboardLightOffForFullscreenVideo"
+    static let fullscreenPollInterval: TimeInterval = 2.5
     /// macOS turns the light off this long after the last input during a video.
     static let videoTimeout: TimeInterval = 1
 
@@ -80,6 +81,7 @@ final class FullscreenVideoKeyboardLightController {
     private let backlight: KeyboardBacklight
     private let fullscreenSpacePIDs: () -> Set<pid_t>
     private var observers: [NSObjectProtocol] = []
+    private var cachedFrontmostPID: pid_t?
     private var timer: Timer?
     private var isRunning = false
     private var pendingWindowCheck = false
@@ -158,6 +160,7 @@ final class FullscreenVideoKeyboardLightController {
         isRunning = false
         observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         observers.removeAll()
+        cachedFrontmostPID = nil
         timer?.invalidate()
         timer = nil
         restoreTimeout()
@@ -166,15 +169,31 @@ final class FullscreenVideoKeyboardLightController {
     private func start() {
         guard !isRunning, backlight.isAvailable else { return }
         isRunning = true
+        cachedFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let center = NSWorkspace.shared.notificationCenter
+        observers.append(center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.cachedFrontmostPID = pid
+                self.evaluateSoon()
+            }
+        })
         for name in [
-            NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.activeSpaceDidChangeNotification,
             NSWorkspace.didWakeNotification,
             NSWorkspace.sessionDidBecomeActiveNotification
         ] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.evaluateSoon() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cachedFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    self.evaluateSoon()
+                }
             })
         }
         evaluate()
@@ -203,7 +222,7 @@ final class FullscreenVideoKeyboardLightController {
 
     private func evaluate() {
         guard isRunning else { return }
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let frontmostPID = cachedFrontmostPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         var fullscreenPIDs = fullscreenSpacePIDs()
         if let frontmostPID, !fullscreenPIDs.contains(frontmostPID),
            Self.coversDisplay(processIdentifier: frontmostPID) {
@@ -246,11 +265,11 @@ final class FullscreenVideoKeyboardLightController {
             timer = nil
             return
         }
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: Self.fullscreenPollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.evaluate() }
         }
-        timer.tolerance = 0.2
-        RunLoop.main.add(timer, forMode: .common)
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .default)
         self.timer = timer
     }
 

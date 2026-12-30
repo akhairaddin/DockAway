@@ -1840,7 +1840,7 @@ private final class BlacklistHelpMenuItemView: NSView {
     private let titleLabel = NSTextField(labelWithString: "About Auto-Hide Blacklist")
     private var hoverWorkItem: DispatchWorkItem?
     private var trackingAreaReference: NSTrackingArea?
-    private lazy var helpPopover = makeHelpPopover()
+    private var helpPopover: NSPopover?
 
     init(titleLeadingInset: CGFloat = 22, iconTrailingInset: CGFloat = 10) {
         super.init(frame: NSRect(x: 0, y: 0, width: 190, height: 28))
@@ -1937,7 +1937,7 @@ private final class BlacklistHelpMenuItemView: NSView {
     override func mouseExited(with event: NSEvent) {
         hoverWorkItem?.cancel()
         hoverWorkItem = nil
-        helpPopover.performClose(nil)
+        helpPopover?.performClose(nil)
         setHighlighted(false)
     }
 
@@ -1960,7 +1960,8 @@ private final class BlacklistHelpMenuItemView: NSView {
         if newWindow == nil {
             hoverWorkItem?.cancel()
             hoverWorkItem = nil
-            helpPopover.performClose(nil)
+            helpPopover?.performClose(nil)
+            helpPopover = nil
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -1975,10 +1976,11 @@ private final class BlacklistHelpMenuItemView: NSView {
     }
 
     private func showPopover() {
-        guard window != nil, !helpPopover.isShown else { return }
-        helpPopover = makeHelpPopover()
+        guard window != nil, helpPopover?.isShown != true else { return }
+        let popover = makeHelpPopover()
+        helpPopover = popover
         setAccessibilityHelp(textProvider())
-        helpPopover.show(relativeTo: bounds, of: self, preferredEdge: .maxX)
+        popover.show(relativeTo: bounds, of: self, preferredEdge: .maxX)
     }
 
     private func setHighlighted(_ highlighted: Bool) {
@@ -3143,7 +3145,25 @@ final class OnboardingPrimaryButton: NSButton {
     private var startedPopoverConfettiCloseWorkItems: [DispatchWorkItem] = []
     private var dockWatcher: DockWatcher! {
         didSet {
+            dockWatcher?.onRunningStateChanged = { running in
+                WindowSnapshotHub.shared.hasExternalWindowEvents = running
+            }
+            dockWatcher?.onMissionControlStateChanged = { [weak self] isActive in
+                if isActive {
+                    self?.desktopChangeTooltip.stepAsideIfNeeded()
+                }
+                self?.menuBarBlackoutController.refreshSuspensionState()
+                WindowSnapshotHub.shared.noteActivity(burstDuration: 1.0, immediate: true)
+            }
+            dockWatcher?.onMissionControlAssistantSuppressionChanged = { [weak self] suppressed in
+                if suppressed {
+                    self?.desktopChangeTooltip.stepAsideIfNeeded()
+                }
+                self?.menuBarBlackoutController.refreshSuspensionState()
+                WindowSnapshotHub.shared.noteActivity(burstDuration: 1.0, immediate: true)
+            }
             dockWatcher?.onAccessibilityEvent = { [weak self] pid, element, notification in
+                WindowSnapshotHub.shared.noteActivity(burstDuration: 0.8)
                 self?.cursorTeleportManager?.handleAccessibilityEvent(
                     processIdentifier: pid,
                     windowElement: element,
@@ -3162,15 +3182,15 @@ final class OnboardingPrimaryButton: NSButton {
             }
         }
     }
-    private var updaterController: SPUStandardUpdaterController!
+    private var updaterController: SPUStandardUpdaterController?
     private var updateMenuItem: NSMenuItem!
-    private var updateFrequencyMenu: NSMenu!
-    private var checkForUpdatesAtLaunchItem: NSMenuItem!
+    private weak var updateFrequencyMenu: NSMenu?
+    private weak var checkForUpdatesAtLaunchItem: NSMenuItem?
     private weak var autoUpdateRowView: DockSettingPersistenceRowView?
-    private var desktopIndicatorAppearanceMenu: NSMenu?
+    private weak var desktopIndicatorAppearanceMenu: NSMenu?
     private var desktopIndicatorPreviewContext: String?
     private var availableUpdateVersion: String?
-    private var blacklistMenu: NSMenu!
+    private weak var blacklistMenu: NSMenu?
     private weak var pauseAutoHideRowView: DockSettingToggleRowView?
     private static let autoHidePausedKey = "autoHidePaused"
     /// "Pause Auto-Hide" keeps the Dock shown while the rest of DockAway runs.
@@ -3182,17 +3202,17 @@ final class OnboardingPrimaryButton: NSButton {
     private var currentBlacklistBundleIdentifier: String?
     private weak var focusOnHoverBlacklistMenu: NSMenu?
     private weak var focusOnHoverBlacklistClearActionView: DockSettingResetControlsRowView?
-    private var dockSettingsMenu: NSMenu!
-    private var dockPositionRowView: DockPositionRowView!
-    private var dockAnimationSliderView: DockSettingSliderView!
-    private var dockRevealDelaySliderView: DockSettingSliderView!
+    private weak var dockSettingsMenu: NSMenu?
+    private weak var dockPositionRowView: DockPositionRowView?
+    private weak var dockAnimationSliderView: DockSettingSliderView?
+    private weak var dockRevealDelaySliderView: DockSettingSliderView?
     private var dockSettingsPersistenceItems = [NSMenuItem]()
-    private var dockSettingsPersistenceNoneRowView: DockSettingPersistenceRowView!
-    private var restoreDockDefaultsRowView: DockSettingResetControlsRowView!
-    private var dockIconClickMinimizeRowView: DockSettingPersistenceRowView?
-    private var dockIconClickHideRowView: DockSettingPersistenceRowView?
-    private var dockIconClickCycleRowView: DockSettingPersistenceRowView?
-    private var launchAtLoginRowView: DockSettingPersistenceRowView!
+    private weak var dockSettingsPersistenceNoneRowView: DockSettingPersistenceRowView?
+    private weak var restoreDockDefaultsRowView: DockSettingResetControlsRowView?
+    private weak var dockIconClickMinimizeRowView: DockSettingPersistenceRowView?
+    private weak var dockIconClickHideRowView: DockSettingPersistenceRowView?
+    private weak var dockIconClickCycleRowView: DockSettingPersistenceRowView?
+    private weak var launchAtLoginRowView: DockSettingPersistenceRowView?
     private var dockSettingsRestartInProgress = false
     private var dockRestartGeneration = 0
     private let dockRestartController = DockRestartController()
@@ -3229,6 +3249,7 @@ final class OnboardingPrimaryButton: NSButton {
     private var activeDesktopStatusText: String?
     private let desktopSwitcher = DesktopSwitcher()
     private var desktopCreationInProgress = false
+    private var suspendingBlackoutForNewDesktop = false
     private var statusMenuIsOpen = false
     /// The app a wallpaper explanation offered as the menu closes goes back to.
     private var wallpaperAccessReturnApplication: NSRunningApplication?
@@ -3238,7 +3259,10 @@ final class OnboardingPrimaryButton: NSButton {
     private var pendingDisplayLayoutRefresh = false
     private var displayAccentGlobalMonitor: Any?
     private var displayAccentLocalMonitor: Any?
+    private var cachedAccentDisplayFrames: [(id: CGDirectDisplayID, frame: NSRect)] = []
+    private var lastAccentDisplayFrame: NSRect?
     private var lastAccentDisplayID: CGDirectDisplayID?
+    private var pendingSwipeEndRefreshWorkItem: DispatchWorkItem?
     private var desktopTilesMenuItem: NSMenuItem?
     private var desktopTileSnapshot: DesktopSelectionSnapshot?
     private var desktopIconRefreshTask: Task<Void, Never>?
@@ -3246,49 +3270,66 @@ final class OnboardingPrimaryButton: NSButton {
     private var pendingDesktopMenuRestoreGeneration: UInt?
     private var pendingRestoredKeyboardSpaceID: UInt64?
     private weak var dockAwaySettingsMenu: NSMenu?
-    private var desktopManagerRowView: DockSettingToggleRowView?
+    private weak var desktopManagerRowView: DockSettingToggleRowView?
     private weak var desktopChangeTooltipMenu: NSMenu?
-    private var desktopChangeTooltipRowView: DockSettingToggleRowView?
-    private var desktopChangeTooltipDurationSliderView: DockSettingSliderView?
+    private weak var desktopChangeTooltipRowView: DockSettingToggleRowView?
+    private weak var desktopChangeTooltipDurationSliderView: DockSettingSliderView?
     private weak var menuBarPaddingSliderView: DockSettingSliderView?
-    private var desktopChangeTooltipAppIconsRowView: DockSettingToggleRowView?
+    private weak var desktopChangeTooltipAppIconsRowView: DockSettingToggleRowView?
     /// Desktop app icons drawn once per app, shared by Desktop Manager and the pill.
-    private var desktopTileIconCache: [String: NSImage] = [:]
+    private let desktopTileIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 48
+        return cache
+    }()
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private let desktopChangeTooltip = DesktopChangeTooltip()
     private static let keepMenuOpenOnDesktopSwitchKey = "keepMenuOpenOnDesktopSwitch"
-    private var keepMenuOpenOnDesktopSwitchRowView: DockSettingPersistenceRowView?
+    private weak var keepMenuOpenOnDesktopSwitchRowView: DockSettingPersistenceRowView?
     private var keepMenuOpenOnDesktopSwitch: Bool {
         get { UserDefaults.standard.bool(forKey: Self.keepMenuOpenOnDesktopSwitchKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.keepMenuOpenOnDesktopSwitchKey) }
     }
-    private var teleportCursorRowView: DockSettingPersistenceRowView?
-    private var teleportWindowMoveRowView: DockSettingPersistenceRowView?
-    private var lockSoundRowView: DockSettingPersistenceRowView?
-    private var unlockSoundRowView: DockSettingPersistenceRowView?
-    private var screenshotClipboardRowView: DockSettingPersistenceRowView?
-    private var screenshotInstantCopyRowView: DockSettingPersistenceRowView?
-    private var greenButtonFillRowView: DockSettingPersistenceRowView?
-    private var menuBarBlackoutRowView: DockSettingPersistenceRowView?
-    private var menuBarBlackoutAccessItem: NSMenuItem?
-    private var desktopBoxWallpaperRowView: DockSettingPersistenceRowView?
-    private var rainbowAppleMenuBarRowView: DockSettingPersistenceRowView?
-    private var menuBarHoverMenusRowView: DockSettingPersistenceRowView?
+    private static let keepMenuOpenOnNewDesktopKey = "keepMenuOpenOnNewDesktop"
+    private weak var keepMenuOpenOnNewDesktopRowView: DockSettingPersistenceRowView?
+    private var keepMenuOpenOnNewDesktop: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.keepMenuOpenOnNewDesktopKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.keepMenuOpenOnNewDesktopKey) }
+    }
+    private weak var teleportCursorRowView: DockSettingPersistenceRowView?
+    private weak var teleportWindowMoveRowView: DockSettingPersistenceRowView?
+    private weak var lockSoundRowView: DockSettingPersistenceRowView?
+    private weak var unlockSoundRowView: DockSettingPersistenceRowView?
+    private weak var screenshotClipboardRowView: DockSettingPersistenceRowView?
+    private weak var screenshotInstantCopyRowView: DockSettingPersistenceRowView?
+    private weak var greenButtonFillRowView: DockSettingPersistenceRowView?
+    private weak var menuBarBlackoutRowView: DockSettingPersistenceRowView?
+    private weak var menuBarBlackoutAccessItem: NSMenuItem?
+    private weak var desktopBoxWallpaperRowView: DockSettingPersistenceRowView?
+    private weak var rainbowAppleMenuBarRowView: DockSettingPersistenceRowView?
+    private weak var menuBarHoverMenusRowView: DockSettingPersistenceRowView?
     private let wallpaperAccessPrompt = WallpaperAccessPrompt()
     private let wallpaperPermissionConsentPrompt = WallpaperPermissionConsentPrompt()
-    private var finderDeleteKeyRowView: DockSettingPersistenceRowView?
-    private var forceClickMiddleClickRowView: DockSettingPersistenceRowView?
-    private var quickLookCopyOrientationRowView: DockSettingPersistenceRowView?
-    private var focusOnHoverEnabledRowView: DockSettingToggleRowView?
-    private var focusOnHoverPointerStopRowView: DockSettingToggleRowView?
-    private var focusOnHoverRaiseRowView: DockSettingToggleRowView?
-    private var focusOnHoverDelaySliderView: DockSettingSliderView?
+    private weak var finderDeleteKeyRowView: DockSettingPersistenceRowView?
+    private weak var forceClickMiddleClickRowView: DockSettingPersistenceRowView?
+    private weak var quickLookCopyOrientationRowView: DockSettingPersistenceRowView?
+    private weak var focusOnHoverEnabledRowView: DockSettingToggleRowView?
+    private weak var focusOnHoverPointerStopRowView: DockSettingToggleRowView?
+    private weak var focusOnHoverRaiseRowView: DockSettingToggleRowView?
+    private weak var focusOnHoverDelaySliderView: DockSettingSliderView?
     private var keyboardNavigationRowViews: [DockSettingKeyRebindRowView] = []
-    private var keyboardNavigationEnabledRowView: DockSettingToggleRowView?
+    private weak var keyboardNavigationEnabledRowView: DockSettingToggleRowView?
+    private weak var rightOptionArrowSwitchRowView: DockSettingToggleRowView?
+    private weak var rightOptionSlashDeleteRowView: DockSettingToggleRowView?
     private var keyboardNavigationHandToggleRows: [NavigationHand: DockSettingHandToggleHeaderView] = [:]
-    private var resetKeyboardControlsRowView: DockSettingResetControlsRowView?
+    private weak var resetKeyboardControlsRowView: DockSettingResetControlsRowView?
     private weak var keyboardNavigationMenu: NSMenu?
     private weak var displayOrderMenu: NSMenu?
     private var displayOrderRows: [DisplayListOrder: DockSettingPersistenceRowView] = [:]
+    private weak var missionControlMenu: NSMenu?
+    private weak var focusOnHoverMenu: NSMenu?
+    private weak var extrasMenu: NSMenu?
+    private weak var advancedMenu: NSMenu?
     private var openShortcutHotKey: DockAwayHotKey?
     private var cursorTeleportManager: CursorTeleportManager?
     private let lockscreenSoundPlayer = LockscreenSoundPlayer()
@@ -3298,8 +3339,8 @@ final class OnboardingPrimaryButton: NSButton {
     private lazy var fullscreenVideoKeyboardLightController = FullscreenVideoKeyboardLightController { [weak self] in
         self?.dockWatcher?.currentFullscreenApplicationPIDs() ?? []
     }
-    private var fullscreenVideoKeyboardLightRowView: DockSettingPersistenceRowView?
-    private var keyboardLightTimeoutRowView: DockAwayMenuRowView?
+    private weak var fullscreenVideoKeyboardLightRowView: DockSettingPersistenceRowView?
+    private weak var keyboardLightTimeoutRowView: DockAwayMenuRowView?
     private var keyboardLightTimeoutChoiceRows: [(seconds: TimeInterval, row: DockSettingPersistenceRowView)] = []
     private let screenshotClipboardManager = ScreenshotClipboardManager.shared
     private let greenButtonFillController = GreenButtonFillController()
@@ -3308,8 +3349,7 @@ final class OnboardingPrimaryButton: NSButton {
     private let menuBarHoverMenusController = MenuBarHoverMenusController()
     private let finderDeleteKeyController = FinderDeleteKeyController()
     private let forceClickMiddleClickController = ForceClickMiddleClickController()
-    /// Fingers on the trackpad, as MultitouchSupport last reported them.
-    private var trackpadFingerCount = 0
+    private let rightOptionArrowSpaceSwitchController = RightOptionArrowSpaceSwitchController()
     private let quickLookCopyOrientationManager = QuickLookCopyOrientationManager()
     private let focusOnHoverController = FocusOnHoverController()
     private let dockIconClickMinimizeController = DockIconClickMinimizeController()
@@ -3422,6 +3462,11 @@ final class OnboardingPrimaryButton: NSButton {
     private var permissionRelaunchIsAutomatic = false
     private var isPermissionRelaunching = false
     private var permissionHealthTimer: Timer?
+    private var frontmostAppObserverToken: UUID?
+    private var lastFrontmostBundleIdentifier: String?
+    private var hasAppliedPermissionSnapshot = false
+    private var lastAppliedPermissionSnapshot: PermissionSnapshot?
+    private var lastAppliedEffectiveAccess: (accessibility: Bool, inputMonitoring: Bool)?
     
     // The Unix signal trapper
     private var sigtermSource: DispatchSourceSignal?
@@ -3431,6 +3476,11 @@ final class OnboardingPrimaryButton: NSButton {
     private var glyphShowsDockVisible: Bool?
     /// Three or more fingers rest on the trackpad.
     private var desktopSwipeContactsActive = false
+    private var desktopSwipeStartSnapshot: DesktopSelectionSnapshot?
+    private var desktopBoundarySwipeHandledForCurrentGesture = false
+    private var dockSwipeEventTap: EventTap?
+    private var dockSwipeStartSnapshot: DesktopSelectionSnapshot?
+    private var dockSwipeHandledForCurrentGesture = false
     /// The Dock arrows, kept apart from the status item's image, which holds
     /// the whole indicator once it's drawn as one template.
     private var statusGlyph: NSImage?
@@ -3542,7 +3592,10 @@ final class OnboardingPrimaryButton: NSButton {
             return allowed.contains(location.rawValue)
         }
         menuBarBlackoutController.isSuspended = { [weak self] in
-            self?.dockWatcher?.isMissionControlActive == true
+            guard let self else { return false }
+            return self.dockWatcher?.isMissionControlActive == true
+                || self.dockWatcher?.suppressMissionControlAssistants == true
+                || self.suspendingBlackoutForNewDesktop
         }
         menuBarBlackoutController.currentSpaceID = { [weak self] display in
             self?.dockWatcher?.desktopSelection(on: display)?.currentID
@@ -3624,6 +3677,9 @@ final class OnboardingPrimaryButton: NSButton {
             CursorTeleportPreference.windowMovePreferenceKey: true,
             "moveCursorToSelectedDisplay": true,
             Self.keepMenuOpenOnDesktopSwitchKey: false,
+            Self.keepMenuOpenOnNewDesktopKey: false,
+            KeyboardNavigationPreferences.rightOptionArrowSwitchKey: false,
+            KeyboardNavigationPreferences.rightOptionSlashDeleteKey: false,
             ChromiumWebAppPlacementController.preferenceKey: true,
             DisplayListOrder.preferenceKey: DisplayListOrder.activeFirst.rawValue
         ])
@@ -3637,11 +3693,17 @@ final class OnboardingPrimaryButton: NSButton {
         desktopChangeTooltip.appIconProvider = { [weak self] spaceID, completion in
             self?.fetchDesktopApplicationIcons(for: spaceID, completion: completion)
         }
+        desktopChangeTooltip.currentSpaceIDProvider = { [weak self] displayID in
+            guard let watcher = self?.dockWatcher else { return nil }
+            watcher.invalidateDesktopSelectionCache()
+            return watcher.desktopSelection(on: displayID)?.currentID
+        }
         desktopChangeTooltip.onAppIconClick = { [weak self] processIdentifier in
             self?.focusApplicationFromPill(processIdentifier)
         }
         desktopChangeTooltip.mustStepAside = { [weak self] in
             self?.dockWatcher?.isMissionControlActive == true
+                || self?.dockWatcher?.suppressMissionControlAssistants == true
         }
         desktopChangeTooltip.restoreToEveryDesktop = { restoreWindowToEveryDesktop($0, "Desktop Change Pill") }
         #if DEBUG
@@ -3654,15 +3716,18 @@ final class OnboardingPrimaryButton: NSButton {
         screenshotClipboardManager.updateThumbnailSuppression()
 
         setupSleepAndLockAwareness()
+        setupMemoryPressureHandler()
         
         // Sparkle keeps scheduled checks gentle, while its updater delegate
         // reports every valid update path (manual, gentle, or automatic) so
         // DockAway can always surface the available version in its menu.
-        updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: self,
-            userDriverDelegate: self
-        )
+        // Defer initializing Sparkle when automatic checks are explicitly off.
+        let automaticChecksExplicitlyDisabled =
+            UserDefaults.standard.object(forKey: "SUEnableAutomaticChecks") != nil
+            && !UserDefaults.standard.bool(forKey: "SUEnableAutomaticChecks")
+        if !automaticChecksExplicitlyDisabled {
+            _ = ensureUpdaterController()
+        }
 
         checkForUpdatesAtLaunchIfEnabled()
 
@@ -3677,6 +3742,22 @@ final class OnboardingPrimaryButton: NSButton {
         finderDeleteKeyController.isSuppressed = { [weak self] in
             self?.statusMenuIsOpen == true
         }
+        rightOptionArrowSpaceSwitchController.isSuppressed = { [weak self] in
+            guard let self else { return true }
+            return self.statusMenuIsOpen
+                || NSApp.modalWindow != nil
+                || StatusMenuFocus.keepsFocusForWindow
+                || DockSettingKeyRebindRowView.isRecording
+                || !self.dockAwayEnabled
+                || !self.automaticSuspensionReasons.isEmpty
+                || self.dockWatcher?.isMissionControlActive == true
+        }
+        rightOptionArrowSpaceSwitchController.onSwitch = { [weak self] direction in
+            self?.switchAdjacentDesktopFromRightOptionArrow(direction)
+        }
+        rightOptionArrowSpaceSwitchController.onDeleteDesktop = { [weak self] in
+            self?.deleteCurrentDesktopFromRightOptionSlash()
+        }
         // Mission Control's clicks and DockAway's own modal alerts go straight through.
         forceClickMiddleClickController.isSuppressed = { [weak self] in
             self?.statusMenuIsOpen == true
@@ -3684,11 +3765,11 @@ final class OnboardingPrimaryButton: NSButton {
                 || StatusMenuFocus.keepsFocusForWindow
                 || self?.dockWatcher?.isMissionControlActive == true
         }
-        // Tells a trackpad click from a mouse's. Unknown while the watcher
-        // isn't running, as when DockAway is paused.
+        // Tells a trackpad click from a mouse's. Reads synchronously from the
+        // multitouch watcher so quick clicks never race a queued main-thread
+        // update, and returns nil while the watcher is stopped or warming up.
         forceClickMiddleClickController.fingersOnTrackpad = { [weak self] in
-            guard let self, self.multitouch.isRunning else { return nil }
-            return self.trackpadFingerCount
+            self?.multitouch.currentFingerCount
         }
         let teleportManager = CursorTeleportManager()
         teleportManager.isMissionControlActive = { [weak self] in
@@ -3696,6 +3777,9 @@ final class OnboardingPrimaryButton: NSButton {
         }
         teleportManager.onWindowMoveTransitionStarted = { [weak self] in
             self?.dockWatcher?.protectWindowMoveTransition()
+        }
+        DockStuckHoverController.shared.isMissionControlActiveOverride = { [weak self] in
+            self?.dockWatcher?.isMissionControlActive == true
         }
         if dockAwayEnabled { teleportManager.start() }
         self.cursorTeleportManager = teleportManager
@@ -3712,6 +3796,8 @@ final class OnboardingPrimaryButton: NSButton {
         refreshChromiumWebAppPlacementController()
         refreshFinderDeleteKeyController()
         refreshForceClickMiddleClickController()
+        refreshRightOptionArrowSpaceSwitchController()
+        refreshDesktopBoundarySwipeObserver()
         refreshQuickLookCopyOrientationManager()
         focusOnHoverController.isSuppressed = { [weak self] in
             guard let self else { return true }
@@ -3728,6 +3814,9 @@ final class OnboardingPrimaryButton: NSButton {
         refreshFocusOnHoverController()
         ScrollActivity.startWatching()
         startPermissionHealthMonitoring()
+        if !automaticSuspensionReasons.isEmpty {
+            applyAutomaticSuspensionToControllers(suspended: true)
+        }
         runtimePermissionAccess.start { [weak self] in
             guard let self, !self.isQuitting else { return }
             // A local capability result must never replace the independently
@@ -3761,6 +3850,13 @@ final class OnboardingPrimaryButton: NSButton {
            !multitouch.isRunning {
             startMultitouchPreHide()
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard permissionSetupInProgress else { return false }
+        NSApp.activate(ignoringOtherApps: true)
+        permissionSetupWindow?.makeKeyAndOrderFront(nil)
+        return true
     }
 
     // MARK: - Sleep & Session Awareness
@@ -3826,6 +3922,9 @@ final class OnboardingPrimaryButton: NSButton {
         if automaticSuspensionReasons.contains(.displayAsleep) {
             return "Display asleep"
         }
+        if permissionSetupInProgress {
+            return "Onboarding window is open"
+        }
         return "App: ?"
     }
 
@@ -3836,10 +3935,13 @@ final class OnboardingPrimaryButton: NSButton {
         if dockSettingsRestartInProgress {
             return dockRestartReason == .preferences ? "DockAway: Applying" : "DockAway: Restarting Dock"
         }
-        return permissionRecoveryRequired
-            && dockAwayEnabled
-            ? "Permission Required"
-            : "DockAway: Paused"
+        if permissionRecoveryRequired && dockAwayEnabled {
+            return "Permission Required"
+        }
+        if permissionSetupInProgress && dockAwayEnabled {
+            return "Setup In Progress"
+        }
+        return "DockAway: Paused"
     }
 
     private var permissionActionTitle: String {
@@ -3968,8 +4070,11 @@ final class OnboardingPrimaryButton: NSButton {
 
         fourFingersDown = false
         fourFingerStartedInMissionControl = false
+        pendingSwipeEndRefreshWorkItem?.cancel()
+        pendingSwipeEndRefreshWorkItem = nil
         dockWatcher?.stop()
         multitouch.stop()
+        stopDesktopBoundarySwipeObserver()
         permissionMonitor.stop()
         permissionRecovery.cancel()
         cancelAutomaticPermissionRelaunch()
@@ -3978,9 +4083,72 @@ final class OnboardingPrimaryButton: NSButton {
             runtimePermissionAccess.invalidate()
         }
         permissionContinuePending = false
+        permissionSetupTimer?.invalidate()
+        permissionSetupTimer = nil
+        applyAutomaticSuspensionToControllers(suspended: true)
+        updatePermissionHealthTimerState()
         renderPermissionSetupState()
         updateDockAwayMenuState()
         dockAwayDebugLog("🌙 DockAway monitoring suspended: \(automaticSuspensionDetail)")
+    }
+
+    private func applyAutomaticSuspensionToControllers(suspended: Bool) {
+        focusOnHoverController.setSuspended(suspended)
+        quickLookCopyOrientationManager.setSuspended(suspended)
+        screenshotClipboardManager.setSuspended(suspended)
+        menuBarBlackoutController.setSystemAway(suspended)
+        rainbowAppleMenuBarController.setSystemAway(suspended)
+        WindowSnapshotHub.shared.setSystemAway(suspended)
+        if suspended {
+            pauseMutedSoundReturnTimer()
+            mutedVolumeMenuBarController.stop()
+            fullscreenVideoKeyboardLightController.stop()
+            forceClickMiddleClickController.stop()
+            rightOptionArrowSpaceSwitchController.setEnabled(false)
+            stopDesktopBoundarySwipeObserver()
+            cursorTeleportManager?.stop()
+            if let monitor = displayAccentGlobalMonitor { NSEvent.removeMonitor(monitor) }
+            if let monitor = displayAccentLocalMonitor { NSEvent.removeMonitor(monitor) }
+            displayAccentGlobalMonitor = nil
+            displayAccentLocalMonitor = nil
+            cachedAccentDisplayFrames.removeAll()
+            lastAccentDisplayFrame = nil
+            lastAccentDisplayID = nil
+        } else {
+            resumeMutedSoundReturnTimerIfNeeded()
+            if dockAwayEnabled {
+                cursorTeleportManager?.start()
+                refreshForceClickMiddleClickController()
+                refreshRightOptionArrowSpaceSwitchController()
+                refreshDesktopBoundarySwipeObserver()
+                if UserDefaults.standard.bool(forKey: MutedVolumeMenuBarController.preferenceKey) {
+                    let accepted = mutedVolumeMenuBarController.setEnabled(true)
+                    mutedVolumeMenuBarRow?.setOn(accepted)
+                }
+                if UserDefaults.standard.bool(forKey: FullscreenVideoKeyboardLightController.preferenceKey) {
+                    fullscreenVideoKeyboardLightController.setEnabled(true)
+                }
+            }
+            configureDisplayAccentTracking()
+        }
+    }
+
+    private func setupMemoryPressureHandler() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.desktopTileIconCache.removeAllObjects()
+                DesktopWallpaperThumbnails.shared.purgeCaches()
+                self.desktopChangeTooltip.purgeCaches()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     private func clearAutomaticSuspension(_ reason: AutomaticSuspensionReason) {
@@ -3997,6 +4165,12 @@ final class OnboardingPrimaryButton: NSButton {
             updateDockAwayMenuState()
             return
         }
+
+        applyAutomaticSuspensionToControllers(suspended: false)
+        if permissionSetupInProgress {
+            startPermissionSetupTimerIfNeeded()
+        }
+        updatePermissionHealthTimerState()
 
         guard dockAwayEnabled, !isQuitting else {
             updateDockAwayMenuState()
@@ -4547,7 +4721,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func configureDisplayAccentTracking() {
-        let enabled = desktopDisplaySections.count > 1 && (DisplayListOrder.current != .numerical || UserDefaults.standard.bool(forKey: "activeDisplayIndicatorFirst") || globalDesktopTextStyle.hierarchical || desktopDisplaySections.contains {
+        let enabled = automaticSuspensionReasons.isEmpty && desktopDisplaySections.count > 1 && (DisplayListOrder.current != .numerical || UserDefaults.standard.bool(forKey: "activeDisplayIndicatorFirst") || globalDesktopTextStyle.hierarchical || desktopDisplaySections.contains {
             let style = displayTextStyle(indicatorDisplayKey($0.snapshot.displayID))
             return style.hierarchical || style.accentOnlyWhenActive == true || style.fillOnlyWhenActive == true || style.pillOnlyWhenActive == true
         })
@@ -4556,11 +4730,21 @@ final class OnboardingPrimaryButton: NSButton {
             if let monitor = displayAccentLocalMonitor { NSEvent.removeMonitor(monitor) }
             displayAccentGlobalMonitor = nil
             displayAccentLocalMonitor = nil
+            cachedAccentDisplayFrames.removeAll()
+            lastAccentDisplayFrame = nil
             lastAccentDisplayID = nil
             return
         }
-        guard displayAccentGlobalMonitor == nil else { return }
+        cachedAccentDisplayFrames = desktopDisplaySections.compactMap { section in
+            let id = section.snapshot.displayID
+            return NSScreen.screen(withDisplayID: id).map { (id, $0.frame) }
+        }
+        guard displayAccentGlobalMonitor == nil else {
+            lastAccentDisplayFrame = cachedAccentDisplayFrames.first { $0.id == lastAccentDisplayID }?.frame
+            return
+        }
         lastAccentDisplayID = pointerDisplayID()
+        lastAccentDisplayFrame = cachedAccentDisplayFrames.first { $0.id == lastAccentDisplayID }?.frame
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         displayAccentGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] _ in
             self?.refreshPointerDisplayAccent()
@@ -4572,7 +4756,13 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func refreshPointerDisplayAccent() {
-        let displayID = pointerDisplayID()
+        let location = NSEvent.mouseLocation
+        if let frame = lastAccentDisplayFrame, frame.contains(location) {
+            return
+        }
+        let matched = cachedAccentDisplayFrames.first { $0.frame.contains(location) }
+        let displayID = matched?.id ?? pointerDisplayID()
+        lastAccentDisplayFrame = matched?.frame ?? cachedAccentDisplayFrames.first { $0.id == displayID }?.frame
         guard displayID != lastAccentDisplayID else { return }
         lastAccentDisplayID = displayID
         if let displayID { recordDisplayUsage(displayID) }
@@ -4595,21 +4785,44 @@ final class OnboardingPrimaryButton: NSButton {
         multitouch.start(
             onFingerCountChange: { [weak self] fingers in
                 guard let self else { return }
-                self.trackpadFingerCount = fingers
                 guard self.monitoringShouldRun else { return }
                 self.dockWatcher?.missionControlTrackpadContactsChanged(fingers)
                 // Ahead of the icon lookups: the black settles before macOS
                 // pictures the desktops for the swipe.
                 self.menuBarBlackoutController.desktopGestureContactsChanged(fingers)
-                if fingers >= 3, !self.desktopSwipeContactsActive { self.prefetchDesktopSwipeIcons() }
+                let wasSwipe = self.desktopSwipeContactsActive
+                if fingers >= 3 {
+                    self.pendingSwipeEndRefreshWorkItem?.cancel()
+                    self.pendingSwipeEndRefreshWorkItem = nil
+                    if !wasSwipe {
+                        self.desktopBoundarySwipeHandledForCurrentGesture = false
+                        if UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey) {
+                            self.desktopSwipeStartSnapshot = self.captureLiveSwipeStartSnapshot(
+                                prefetchBoundaryCurrent: true
+                            )
+                        } else {
+                            self.desktopSwipeStartSnapshot = nil
+                            self.prefetchDesktopSwipeIcons()
+                        }
+                    }
+                }
                 self.desktopSwipeContactsActive = fingers >= 3
                 self.desktopChangeTooltip.desktopGestureContactsChanged(fingers)
                 if fingers < 3 {
+                    self.desktopSwipeStartSnapshot = nil
+                    self.desktopBoundarySwipeHandledForCurrentGesture = false
+                }
+                if fingers < 3, wasSwipe {
                     // Refresh even when the gesture was cancelled and macOS
                     // didn't post a changed-Space notification.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                        self?.refreshDesktopTiles()
+                    self.pendingSwipeEndRefreshWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.pendingSwipeEndRefreshWorkItem = nil
+                        self.refreshDesktopTiles()
                     }
+                    self.pendingSwipeEndRefreshWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
                 }
 
                 guard
@@ -4665,6 +4878,27 @@ final class OnboardingPrimaryButton: NSButton {
 
                 self.dockWatcher?.missionControlTrackpadMotionDetected(motion)
 
+                if (motion == .horizontalLeft || motion == .horizontalRight),
+                   UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey) {
+                    let config = DesktopSwipePreview.TrackpadSwipeConfiguration.current()
+                    let fingers = self.multitouch.currentFingerCount ?? (self.desktopSwipeContactsActive ? 4 : 0)
+                    if config.allowsHorizontalSpaceSwipe(fingerCount: fingers) {
+                        let forward = config.movesForward(movingFingersLeft: motion == .horizontalLeft)
+                        let startSnapshot = self.desktopSwipeStartSnapshot
+                            ?? self.captureLiveSwipeStartSnapshot(prefetchBoundaryCurrent: false)
+                        let isBoundary = startSnapshot.map {
+                            DesktopSwipePreview.isBoundarySwipe(
+                                in: $0.orderedSpaceIDs,
+                                from: $0.currentID,
+                                forward: forward
+                            )
+                        } ?? false
+                        if !isBoundary {
+                            self.desktopChangeTooltip.desktopHorizontalSwipeStarted()
+                        }
+                    }
+                }
+
                 guard
                     self.hideOnFourFingerTouch,
                     self.fourFingersDown,
@@ -4718,6 +4952,18 @@ final class OnboardingPrimaryButton: NSButton {
                         ? "  ⚡ Motion confirmed → hidden hold armed"
                         : "  ⚡ Motion confirmed → pre-hide suppressed"
                 )
+            },
+            onHorizontalSwipe: { [weak self] swipe in
+                guard
+                    let self,
+                    self.monitoringShouldRun,
+                    UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey),
+                    !self.desktopBoundarySwipeHandledForCurrentGesture
+                else { return }
+                let config = DesktopSwipePreview.TrackpadSwipeConfiguration.current()
+                guard config.allowsHorizontalSpaceSwipe(fingerCount: swipe.fingerCount) else { return }
+                let forward = config.movesForward(movingFingersLeft: swipe.direction == .left)
+                self.handleDesktopBoundarySwipe(forward: forward, startSnapshot: self.desktopSwipeStartSnapshot)
             }
         )
 
@@ -4746,11 +4992,13 @@ final class OnboardingPrimaryButton: NSButton {
 
     // MARK: - Dynamic Glyph
 
-    // The Dock's live autohide setting. A fresh instance every call, since a
-    // long-lived UserDefaults for another app's domain can serve a stale
-    // snapshot of that domain.
+    // The Dock's live autohide setting, synchronized via CFPreferences so
+    // cached values from another app's domain cannot report a stale state.
     private func isDockCurrentlyVisible() -> Bool {
-        !(UserDefaults(suiteName: "com.apple.dock")?.bool(forKey: "autohide") ?? false)
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let isHidden = (CFPreferencesCopyAppValue("autohide" as CFString, domain) as? NSNumber)?.boolValue ?? false
+        return !isHidden
     }
 
     // DockWatcher calls this from its existing state-read and command paths.
@@ -4809,7 +5057,7 @@ final class OnboardingPrimaryButton: NSButton {
             inactiveActionTitle: permissionRecoveryRequired
                 && dockAwayEnabled
                 ? permissionActionTitle
-                : "Resume DockAway",
+                : (permissionSetupInProgress && dockAwayEnabled ? "Show Setup" : "Resume DockAway"),
             warning: multitouchWarningVisible
         )
         statusContainer.addSubview(statusView)
@@ -4869,7 +5117,6 @@ final class OnboardingPrimaryButton: NSButton {
         blacklistMenu.delegate = self
         blacklistItem.submenu = blacklistMenu
         self.blacklistMenu = blacklistMenu
-        rebuildBlacklistMenu()
 
         let dockSettingsItem = NSMenuItem(
             title: "Dock Settings",
@@ -4895,7 +5142,112 @@ final class OnboardingPrimaryButton: NSButton {
         let dockSettingsMenu = NSMenu(title: "Dock Settings")
         dockSettingsMenu.autoenablesItems = false
         dockSettingsMenu.delegate = self
+        dockSettingsItem.submenu = dockSettingsMenu
+        self.dockSettingsMenu = dockSettingsMenu
+        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
+        menu.addItem(dockSettingsItem)
+        menu.addItem(blacklistItem)
+        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
 
+        // --- SPARKLE UPDATE MENU ITEM  ---
+        let updateMenuItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+            keyEquivalent: ""
+        )
+        let updateRowView = DockAwayMenuRowView(
+            title: "Check for Updates…",
+            icon: NSImage(
+                systemSymbolName: "arrow.triangle.2.circlepath",
+                accessibilityDescription: "Check for Updates"
+            ),
+            leadingInset: 12,
+            titleLeadingAdjustment: 2,
+            actionHandler: { [weak self] in
+                self?.ensureUpdaterController().checkForUpdates(nil)
+            }
+        )
+        updateMenuItem.view = updateRowView
+        updateMenuItem.target = updaterController
+        updateMenuItem.isEnabled = true
+        self.updateMenuItem = updateMenuItem
+        refreshUpdateMenuItem()
+
+        menu.addItem(updateMenuItem)
+
+        // DockAway Settings
+        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
+        let dockAwaySettingsItem = NSMenuItem(title: "DockAway Settings", action: nil, keyEquivalent: "")
+        dockAwaySettingsItem.view = DockAwayMenuRowView(
+            title: "DockAway Settings",
+            icon: NSImage(
+                systemSymbolName: "gearshape",
+                accessibilityDescription: "DockAway Settings"
+            ),
+            hasSubmenu: true,
+            leadingInset: 12,
+            titleLeadingAdjustment: 2
+        )
+        dockAwaySettingsItem.state = .on
+        dockAwaySettingsItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "gearshape",
+            accessibilityDescription: "DockAway Settings"
+        ))
+        let dockAwaySettingsMenu = NSMenu(title: "DockAway Settings")
+        dockAwaySettingsMenu.autoenablesItems = false
+        dockAwaySettingsMenu.delegate = self
+        self.dockAwaySettingsMenu = dockAwaySettingsMenu
+        dockAwaySettingsItem.submenu = dockAwaySettingsMenu
+        menu.addItem(dockAwaySettingsItem)
+
+        let aboutMenuItem = NSMenuItem(title: "About DockAway", action: #selector(showAbout), keyEquivalent: "")
+        aboutMenuItem.target = self
+        let aboutRowView = DockAwayMenuRowView(
+            title: "About",
+            leadingInset: 12,
+            titleLeadingAdjustment: 2,
+            actionHandler: { [weak self] in
+                self?.showAbout()
+            }
+        )
+        // The version you have, in gray at the trailing edge.
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            aboutRowView.detail = "v\(version)"
+            aboutRowView.setAccessibilityLabel("About DockAway, version \(version)")
+        }
+        aboutMenuItem.view = aboutRowView
+        menu.addItem(aboutMenuItem)
+
+        let quitMenuItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
+        quitMenuItem.target = self
+        quitMenuItem.state = .on
+        quitMenuItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "power",
+            accessibilityDescription: "Quit DockAway"
+        ))
+        quitMenuItem.view = DockAwayMenuRowView(
+            title: "Quit",
+            icon: NSImage(
+                systemSymbolName: "power",
+                accessibilityDescription: "Quit DockAway"
+            ),
+            shortcut: "⌘Q",
+            leadingInset: 12,
+            titleLeadingAdjustment: 2,
+            actionHandler: { [weak self] in
+                self?.quit()
+            }
+        )
+        menu.addItem(quitMenuItem)
+
+        installDesktopMenuDelegates(in: menu)
+        statusItem.menu = menu
+    }
+
+    // MARK: - Lazy Submenu Population & Pruning
+
+    private func populateDockSettingsMenuIfNeeded(_ dockSettingsMenu: NSMenu) {
+        guard dockSettingsMenu.items.isEmpty else { return }
         let positionItem = NSMenuItem()
         positionItem.view = DockSettingSectionHeaderView(title: "Dock Position")
         let dockPositionDisplayOrder: [DockPosition] = [.left, .bottom, .right]
@@ -5095,9 +5447,6 @@ final class OnboardingPrimaryButton: NSButton {
         restartItem.action = #selector(DockAwayMenuRowView.performMenuAction(_:))
         restartDockMenuItem = restartItem
         restartDockRowView = restartRow
-
-        dockSettingsItem.submenu = dockSettingsMenu
-        self.dockSettingsMenu = dockSettingsMenu
         self.dockPositionRowView = positionRowView
         self.dockAnimationSliderView = animationSliderView
         self.dockRevealDelaySliderView = revealDelaySliderView
@@ -5138,64 +5487,10 @@ final class OnboardingPrimaryButton: NSButton {
         dockSettingsMenu.addItem(wideMenuSeparator(width: 240, leadingInset: 18, trailingInset: 14))
         dockSettingsMenu.addItem(restoreDockDefaultsItem)
         dockSettingsMenu.addItem(restartItem)
-        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
-        menu.addItem(dockSettingsItem)
-        menu.addItem(blacklistItem)
-        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
+    }
 
-        // --- SPARKLE UPDATE MENU ITEM  ---
-        let updateMenuItem = NSMenuItem(
-            title: "Check for Updates…",
-            action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
-            keyEquivalent: ""
-        )
-        let updateRowView = DockAwayMenuRowView(
-            title: "Check for Updates…",
-            icon: NSImage(
-                systemSymbolName: "arrow.triangle.2.circlepath",
-                accessibilityDescription: "Check for Updates"
-            ),
-            leadingInset: 12,
-            titleLeadingAdjustment: 2,
-            actionHandler: { [weak self] in
-                self?.updaterController?.checkForUpdates(nil)
-            }
-        )
-        updateMenuItem.view = updateRowView
-        self.updateMenuItem = updateMenuItem
-        refreshUpdateMenuItem()
-
-        // Safety check to ensure we have a controller
-        if let controller = self.updaterController {
-            updateMenuItem.target = controller
-            updateMenuItem.isEnabled = true
-        } else {
-            // If it's nil, we initialize it right here as a fallback
-            self.updaterController = SPUStandardUpdaterController(
-                startingUpdater: true,
-                updaterDelegate: self,
-                userDriverDelegate: self
-            )
-            updateMenuItem.target = self.updaterController
-            updateMenuItem.isEnabled = true
-        }
-
-        menu.addItem(updateMenuItem)
-
-        let updateFrequencyItem = NSMenuItem(
-            title: "Update Frequency",
-            action: nil,
-            keyEquivalent: ""
-        )
-        updateFrequencyItem.state = .on
-        updateFrequencyItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "clock.arrow.circlepath",
-            accessibilityDescription: "Update Frequency"
-        ))
-
-        let updateFrequencyMenu = NSMenu(title: "Update Frequency")
-        updateFrequencyMenu.autoenablesItems = false
-
+    private func populateUpdateFrequencyMenuIfNeeded(_ updateFrequencyMenu: NSMenu) {
+        guard updateFrequencyMenu.items.isEmpty else { return }
         let checkForUpdatesAtLaunchItem = NSMenuItem()
         checkForUpdatesAtLaunchItem.tag = -1
         checkForUpdatesAtLaunchItem.toolTip =
@@ -5218,7 +5513,7 @@ final class OnboardingPrimaryButton: NSButton {
         autoUpdateItem.toolTip = "Download and install new DockAway versions automatically when they're found"
         let autoUpdateRowView = DockSettingPersistenceRowView(
             title: "Auto Update",
-            isOn: updaterController?.updater.automaticallyDownloadsUpdates ?? false,
+            isOn: updaterController?.updater.automaticallyDownloadsUpdates ?? UserDefaults.standard.bool(forKey: "SUAutomaticallyUpdate"),
             width: 170,
             leadingInset: 20
         ) { [weak self] enabled in
@@ -5244,37 +5539,11 @@ final class OnboardingPrimaryButton: NSButton {
             }
             updateFrequencyMenu.addItem(item)
         }
-        updateFrequencyItem.submenu = updateFrequencyMenu
-        self.updateFrequencyMenu = updateFrequencyMenu
-        refreshUpdateFrequencyMenu()
+    }
 
-        // DockAway Settings
-        menu.addItem(wideMenuSeparator(width: 190, leadingInset: 14, trailingInset: 14))
-        let dockAwaySettingsItem = NSMenuItem(title: "DockAway Settings", action: nil, keyEquivalent: "")
-        dockAwaySettingsItem.view = DockAwayMenuRowView(
-            title: "DockAway Settings",
-            icon: NSImage(
-                systemSymbolName: "gearshape",
-                accessibilityDescription: "DockAway Settings"
-            ),
-            hasSubmenu: true,
-            leadingInset: 12,
-            titleLeadingAdjustment: 2
-        )
-        dockAwaySettingsItem.state = .on
-        dockAwaySettingsItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "gearshape",
-            accessibilityDescription: "DockAway Settings"
-        ))
-        let dockAwaySettingsMenu = NSMenu(title: "DockAway Settings")
-        dockAwaySettingsMenu.autoenablesItems = false
-        dockAwaySettingsMenu.delegate = self
-        self.dockAwaySettingsMenu = dockAwaySettingsMenu
-
-        // Narrow enough to leave little room beside "Teleport Pointer to Dock
-        // Icon's Window", the longest row.
+    private func populateDockAwaySettingsMenuIfNeeded(_ dockAwaySettingsMenu: NSMenu) {
+        guard dockAwaySettingsMenu.items.isEmpty else { return }
         let settingsRowWidth: CGFloat = 300
-
         let desktopManagerItem = NSMenuItem(title: "Desktop Manager", action: nil, keyEquivalent: "")
         let desktopManagerRow = DockSettingToggleRowView(
             title: "Desktop Manager",
@@ -5307,6 +5576,21 @@ final class OnboardingPrimaryButton: NSButton {
         launchAtLogin.view = launchAtLoginRowView
         self.launchAtLoginRowView = launchAtLoginRowView
         dockAwaySettingsMenu.addItem(launchAtLogin)
+        let updateFrequencyItem = NSMenuItem(
+            title: "Update Frequency",
+            action: nil,
+            keyEquivalent: ""
+        )
+        updateFrequencyItem.state = .on
+        updateFrequencyItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "clock.arrow.circlepath",
+            accessibilityDescription: "Update Frequency"
+        ))
+        let updateFrequencyMenu = NSMenu(title: "Update Frequency")
+        updateFrequencyMenu.autoenablesItems = false
+        updateFrequencyMenu.delegate = self
+        updateFrequencyItem.submenu = updateFrequencyMenu
+        self.updateFrequencyMenu = updateFrequencyMenu
         updateFrequencyItem.view = DockAwayMenuRowView(
             title: "Update Frequency",
             icon: NSImage(
@@ -5360,6 +5644,26 @@ final class OnboardingPrimaryButton: NSButton {
         keepMenuOpenItem.view = keepMenuOpenRow
         self.keepMenuOpenOnDesktopSwitchRowView = keepMenuOpenRow
 
+        let keepMenuOpenOnNewDesktopTitle = "Keep Menu Open on New Desktop"
+        let keepMenuOpenOnNewDesktopItem = NSMenuItem(title: keepMenuOpenOnNewDesktopTitle, action: nil, keyEquivalent: "")
+        let keepMenuOpenOnNewDesktopRow = DockSettingPersistenceRowView(
+            title: keepMenuOpenOnNewDesktopTitle,
+            isOn: keepMenuOpenOnNewDesktop,
+            width: settingsRowWidth,
+            leadingInset: 12, trailingInset: 7, titleLeadingAdjustment: 2,
+            indicatorSize: 14,
+            helpHeading: keepMenuOpenOnNewDesktopTitle,
+            helpTextProvider: {
+                "Keeps or reopens the DockAway menu automatically after you create a new desktop in Desktop Manager.\n\n• Off by default: creates the new desktop, switches to it, and closes the menu.\n• Turn this on to stay on the current desktop with the menu open while adding multiple desktops in a row."
+            }
+        ) { [weak self] enabled in
+            self?.keepMenuOpenOnNewDesktop = enabled
+            self?.keepMenuOpenOnNewDesktopRowView?.setOn(enabled)
+        }
+        keepMenuOpenOnNewDesktopRow.autoresizingMask = [.width]
+        keepMenuOpenOnNewDesktopItem.view = keepMenuOpenOnNewDesktopRow
+        self.keepMenuOpenOnNewDesktopRowView = keepMenuOpenOnNewDesktopRow
+
         let boxWallpaperTitle = "Show Wallpaper in Desktop Boxes"
         let boxWallpaperItem = NSMenuItem(title: boxWallpaperTitle, action: nil, keyEquivalent: "")
         let boxWallpaperRow = DockSettingPersistenceRowView(
@@ -5386,12 +5690,179 @@ final class OnboardingPrimaryButton: NSButton {
             systemSymbolName: "keyboard",
             accessibilityDescription: "Keyboard Navigation"
         ))
-
         let keyboardNavMenu = NSMenu(title: "Keyboard Navigation")
         keyboardNavMenu.autoenablesItems = false
         keyboardNavMenu.delegate = self
         self.keyboardNavigationMenu = keyboardNavMenu
+        keyboardNavItem.submenu = keyboardNavMenu
+        dockAwaySettingsMenu.addItem(keyboardNavItem)
+        dockAwaySettingsMenu.addItem(boxWallpaperItem)
+        dockAwaySettingsMenu.addItem(managerPointerItem)
+        dockAwaySettingsMenu.addItem(keepMenuOpenItem)
+        dockAwaySettingsMenu.addItem(keepMenuOpenOnNewDesktopItem)
+        dockAwaySettingsMenu.addItem(wideMenuSeparator(width: settingsRowWidth, leadingInset: 14, trailingInset: 14))
 
+        let teleportCursorItem = NSMenuItem(title: "Teleport Pointer to Dock Icon's Window", action: nil, keyEquivalent: "")
+        let teleportCursorRow = DockSettingPersistenceRowView(
+            title: "Teleport Pointer to Dock Icon's Window",
+            isOn: isTeleportCursorEnabled,
+            width: settingsRowWidth,
+            leadingInset: 12,
+            trailingInset: 7,
+            titleLeadingAdjustment: 2,
+            indicatorSize: 14,
+            helpHeading: "Teleport Pointer to Dock Icon's Window",
+            helpTextProvider: {
+                "When switching to an application on another display, automatically moves the mouse pointer to that app's frontmost window.\n\n• Waits for the click to finish and the window to settle before moving your pointer.\n• Eliminates long pointer travel across multi-monitor workspaces.\n• Only teleports when switching to an app on a different display."
+            }
+        ) { [weak self] enabled in
+            self?.setTeleportCursorEnabled(enabled)
+        }
+        teleportCursorRow.autoresizingMask = [.width]
+        teleportCursorItem.view = teleportCursorRow
+        self.teleportCursorRowView = teleportCursorRow
+        dockAwaySettingsMenu.addItem(teleportCursorItem)
+
+        let teleportWindowMoveTitle = "Teleport Pointer on “Move to Display”"
+        let teleportWindowMoveItem = NSMenuItem(title: teleportWindowMoveTitle, action: nil, keyEquivalent: "")
+        let teleportWindowMoveRow = DockSettingPersistenceRowView(
+            title: teleportWindowMoveTitle,
+            isOn: isTeleportWindowMoveEnabled,
+            width: settingsRowWidth,
+            leadingInset: 12,
+            trailingInset: 7,
+            titleLeadingAdjustment: 2,
+            indicatorSize: 14,
+            helpHeading: "Teleport Pointer on “Move to Display”",
+            helpTextProvider: {
+                "When moving a window to another monitor via macOS window controls, automatically teleports your mouse pointer along with the window.\n\n• Works when clicking “Move to [Display]” in the green window button options.\n• Keeps your focus immediately on the window in its new location.\n• Continues your workflow uninterrupted without searching for your pointer."
+            }
+        ) { [weak self] enabled in
+            self?.setTeleportWindowMoveEnabled(enabled)
+        }
+        teleportWindowMoveRow.autoresizingMask = [.width]
+        teleportWindowMoveItem.view = teleportWindowMoveRow
+        self.teleportWindowMoveRowView = teleportWindowMoveRow
+        dockAwaySettingsMenu.addItem(teleportWindowMoveItem)
+        dockAwaySettingsMenu.addItem(wideMenuSeparator(width: settingsRowWidth, leadingInset: 14, trailingInset: 14))
+        let focusOnHoverTitle = "Focus on Hover"
+        let focusOnHoverItem = NSMenuItem(
+            title: focusOnHoverTitle,
+            action: nil,
+            keyEquivalent: ""
+        )
+        let focusOnHoverIcon = NSImage(
+            systemSymbolName: "cursorarrow.motionlines",
+            accessibilityDescription: focusOnHoverTitle
+        ) ?? NSImage(
+            systemSymbolName: "cursorarrow",
+            accessibilityDescription: focusOnHoverTitle
+        )
+        focusOnHoverItem.view = DockAwayMenuRowView(
+            title: focusOnHoverTitle,
+            icon: focusOnHoverIcon,
+            hasSubmenu: true,
+            leadingInset: 12,
+            titleLeadingAdjustment: 0,
+            width: settingsRowWidth
+        )
+        focusOnHoverItem.state = .on
+        focusOnHoverItem.onStateImage = menuIcon(from: focusOnHoverIcon)
+        let focusOnHoverMenu = NSMenu(title: focusOnHoverTitle)
+        focusOnHoverMenu.autoenablesItems = false
+        focusOnHoverMenu.delegate = self
+        self.focusOnHoverMenu = focusOnHoverMenu
+        focusOnHoverItem.submenu = focusOnHoverMenu
+        let displayOrderItem = NSMenuItem(title: "List Active Display on Top", action: nil, keyEquivalent: "")
+        displayOrderItem.view = SubmenuLabelView.displayOrder()
+        displayOrderItem.state = .on
+        displayOrderItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "display",
+            accessibilityDescription: "List Active Display on Top"
+        ))
+        let displayOrderMenu = NSMenu(title: displayOrderItem.title)
+        displayOrderMenu.autoenablesItems = false
+        displayOrderMenu.delegate = self
+        self.displayOrderMenu = displayOrderMenu
+        displayOrderItem.submenu = displayOrderMenu
+        let desktopIndicatorAppearanceItem = NSMenuItem(title: "Menu Bar Indicator", action: nil, keyEquivalent: "")
+        desktopIndicatorAppearanceItem.view = SubmenuLabelView.desktopIndicatorAppearance()
+        desktopIndicatorAppearanceItem.state = .on
+        desktopIndicatorAppearanceItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "menubar.rectangle",
+            accessibilityDescription: "Menu Bar Indicator"
+        ))
+        let desktopIndicatorAppearanceMenu = NSMenu(title: "Menu Bar Indicator")
+        desktopIndicatorAppearanceMenu.autoenablesItems = false
+        desktopIndicatorAppearanceMenu.delegate = self
+        self.desktopIndicatorAppearanceMenu = desktopIndicatorAppearanceMenu
+        desktopIndicatorAppearanceItem.submenu = desktopIndicatorAppearanceMenu
+        let missionControlItem = NSMenuItem(title: "Mission Control", action: nil, keyEquivalent: "")
+        missionControlItem.view = SubmenuLabelView.missionControl()
+        missionControlItem.state = .on
+        missionControlItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "rectangle.3.group",
+            accessibilityDescription: "Mission Control"
+        ))
+        let missionControlMenu = NSMenu(title: "Mission Control")
+        missionControlMenu.delegate = self
+        missionControlMenu.autoenablesItems = false
+        self.missionControlMenu = missionControlMenu
+        missionControlItem.submenu = missionControlMenu
+        dockAwaySettingsMenu.addItem(desktopIndicatorAppearanceItem)
+        dockAwaySettingsMenu.addItem(displayOrderItem)
+        dockAwaySettingsMenu.addItem(missionControlItem)
+        dockAwaySettingsMenu.addItem(focusOnHoverItem)
+        let extrasItem = NSMenuItem(title: "Extras", action: nil, keyEquivalent: "")
+        extrasItem.view = DockAwayMenuRowView(
+            title: "Extras",
+            icon: NSImage(
+                systemSymbolName: "ellipsis.circle",
+                accessibilityDescription: "Extras"
+            ),
+            hasSubmenu: true,
+            leadingInset: 12,
+            titleLeadingAdjustment: 0,
+            width: settingsRowWidth
+        )
+        extrasItem.state = .on
+        extrasItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "ellipsis.circle",
+            accessibilityDescription: "Extras"
+        ))
+        let extrasMenu = NSMenu(title: "Extras")
+        extrasMenu.autoenablesItems = false
+        extrasMenu.delegate = self
+        self.extrasMenu = extrasMenu
+        extrasItem.submenu = extrasMenu
+        dockAwaySettingsMenu.addItem(extrasItem)
+        let advancedItem = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
+        advancedItem.view = DockAwayMenuRowView(
+            title: "Advanced",
+            icon: NSImage(
+                systemSymbolName: "gearshape.2",
+                accessibilityDescription: "Advanced"
+            ),
+            hasSubmenu: true,
+            leadingInset: 12,
+            titleLeadingAdjustment: 0,
+            width: settingsRowWidth
+        )
+        advancedItem.state = .on
+        advancedItem.onStateImage = menuIcon(from: NSImage(
+            systemSymbolName: "gearshape.2",
+            accessibilityDescription: "Advanced"
+        ))
+        let advancedMenu = NSMenu(title: "Advanced")
+        advancedMenu.autoenablesItems = false
+        advancedMenu.delegate = self
+        self.advancedMenu = advancedMenu
+        advancedItem.submenu = advancedMenu
+        dockAwaySettingsMenu.addItem(advancedItem)
+    }
+
+    private func populateKeyboardNavigationMenuIfNeeded(_ keyboardNavMenu: NSMenu) {
+        guard keyboardNavMenu.items.isEmpty else { return }
         let navSubmenuWidth: CGFloat = 320
 
         let enableNavTitle = "Keyboard Navigation"
@@ -5454,6 +5925,44 @@ final class OnboardingPrimaryButton: NSButton {
             keyboardNavMenu.addItem(item)
             navRows.append(row)
         }
+
+        let rightOptionArrowTitle = "Switch Desktops (Right ⌥ + ←/→)"
+        let rightOptionArrowItem = NSMenuItem(title: rightOptionArrowTitle, action: nil, keyEquivalent: "")
+        let rightOptionArrowRow = DockSettingToggleRowView(
+            title: rightOptionArrowTitle,
+            isOn: KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled,
+            width: navSubmenuWidth,
+            leadingInset: 18,
+            trailingInset: 18
+        ) { [weak self] enabled in
+            KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled = enabled
+            self?.refreshRightOptionArrowSpaceSwitchController()
+            self?.refreshKeyboardNavigationMenu()
+        }
+        rightOptionArrowRow.setControlEnabled(isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
+        rightOptionArrowRow.autoresizingMask = [.width]
+        rightOptionArrowItem.view = rightOptionArrowRow
+        self.rightOptionArrowSwitchRowView = rightOptionArrowRow
+        keyboardNavMenu.addItem(rightOptionArrowItem)
+
+        let rightOptionSlashTitle = "Delete Desktop (Right ⌥ + /)"
+        let rightOptionSlashItem = NSMenuItem(title: rightOptionSlashTitle, action: nil, keyEquivalent: "")
+        let rightOptionSlashRow = DockSettingToggleRowView(
+            title: rightOptionSlashTitle,
+            isOn: KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled,
+            width: navSubmenuWidth,
+            leadingInset: 18,
+            trailingInset: 18
+        ) { [weak self] enabled in
+            KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled = enabled
+            self?.refreshRightOptionArrowSpaceSwitchController()
+            self?.refreshKeyboardNavigationMenu()
+        }
+        rightOptionSlashRow.setControlEnabled(isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
+        rightOptionSlashRow.autoresizingMask = [.width]
+        rightOptionSlashItem.view = rightOptionSlashRow
+        self.rightOptionSlashDeleteRowView = rightOptionSlashRow
+        keyboardNavMenu.addItem(rightOptionSlashItem)
 
         keyboardNavMenu.addItem(wideMenuSeparator(width: navSubmenuWidth, leadingInset: 18, trailingInset: 14))
 
@@ -5536,85 +6045,11 @@ final class OnboardingPrimaryButton: NSButton {
         resetControlsItem.view = resetControlsRow
         self.resetKeyboardControlsRowView = resetControlsRow
         keyboardNavMenu.addItem(resetControlsItem)
+    }
 
-        keyboardNavItem.submenu = keyboardNavMenu
-        dockAwaySettingsMenu.addItem(keyboardNavItem)
-        dockAwaySettingsMenu.addItem(boxWallpaperItem)
-        dockAwaySettingsMenu.addItem(managerPointerItem)
-        dockAwaySettingsMenu.addItem(keepMenuOpenItem)
-        dockAwaySettingsMenu.addItem(wideMenuSeparator(width: settingsRowWidth, leadingInset: 14, trailingInset: 14))
-
-        let teleportCursorItem = NSMenuItem(title: "Teleport Pointer to Dock Icon's Window", action: nil, keyEquivalent: "")
-        let teleportCursorRow = DockSettingPersistenceRowView(
-            title: "Teleport Pointer to Dock Icon's Window",
-            isOn: isTeleportCursorEnabled,
-            width: settingsRowWidth,
-            leadingInset: 12,
-            trailingInset: 7,
-            titleLeadingAdjustment: 2,
-            indicatorSize: 14,
-            helpHeading: "Teleport Pointer to Dock Icon's Window",
-            helpTextProvider: {
-                "When switching to an application on another display, automatically moves the mouse pointer to that app's frontmost window.\n\n• Waits for the click to finish and the window to settle before moving your pointer.\n• Eliminates long pointer travel across multi-monitor workspaces.\n• Only teleports when switching to an app on a different display."
-            }
-        ) { [weak self] enabled in
-            self?.setTeleportCursorEnabled(enabled)
-        }
-        teleportCursorRow.autoresizingMask = [.width]
-        teleportCursorItem.view = teleportCursorRow
-        self.teleportCursorRowView = teleportCursorRow
-        dockAwaySettingsMenu.addItem(teleportCursorItem)
-
-        let teleportWindowMoveTitle = "Teleport Pointer on “Move to Display”"
-        let teleportWindowMoveItem = NSMenuItem(title: teleportWindowMoveTitle, action: nil, keyEquivalent: "")
-        let teleportWindowMoveRow = DockSettingPersistenceRowView(
-            title: teleportWindowMoveTitle,
-            isOn: isTeleportWindowMoveEnabled,
-            width: settingsRowWidth,
-            leadingInset: 12,
-            trailingInset: 7,
-            titleLeadingAdjustment: 2,
-            indicatorSize: 14,
-            helpHeading: "Teleport Pointer on “Move to Display”",
-            helpTextProvider: {
-                "When moving a window to another monitor via macOS window controls, automatically teleports your mouse pointer along with the window.\n\n• Works when clicking “Move to [Display]” in the green window button options.\n• Keeps your focus immediately on the window in its new location.\n• Continues your workflow uninterrupted without searching for your pointer."
-            }
-        ) { [weak self] enabled in
-            self?.setTeleportWindowMoveEnabled(enabled)
-        }
-        teleportWindowMoveRow.autoresizingMask = [.width]
-        teleportWindowMoveItem.view = teleportWindowMoveRow
-        self.teleportWindowMoveRowView = teleportWindowMoveRow
-        dockAwaySettingsMenu.addItem(teleportWindowMoveItem)
-        dockAwaySettingsMenu.addItem(wideMenuSeparator(width: settingsRowWidth, leadingInset: 14, trailingInset: 14))
-
-        let focusOnHoverTitle = "Focus on Hover"
-        let focusOnHoverItem = NSMenuItem(
-            title: focusOnHoverTitle,
-            action: nil,
-            keyEquivalent: ""
-        )
-        let focusOnHoverIcon = NSImage(
-            systemSymbolName: "cursorarrow.motionlines",
-            accessibilityDescription: focusOnHoverTitle
-        ) ?? NSImage(
-            systemSymbolName: "cursorarrow",
-            accessibilityDescription: focusOnHoverTitle
-        )
-        focusOnHoverItem.view = DockAwayMenuRowView(
-            title: focusOnHoverTitle,
-            icon: focusOnHoverIcon,
-            hasSubmenu: true,
-            leadingInset: 12,
-            titleLeadingAdjustment: 0,
-            width: settingsRowWidth
-        )
-        focusOnHoverItem.state = .on
-        focusOnHoverItem.onStateImage = menuIcon(from: focusOnHoverIcon)
-
-        let focusOnHoverMenu = NSMenu(title: focusOnHoverTitle)
-        focusOnHoverMenu.autoenablesItems = false
-        focusOnHoverMenu.delegate = self
+    private func populateFocusOnHoverMenuIfNeeded(_ focusOnHoverMenu: NSMenu) {
+        guard focusOnHoverMenu.items.isEmpty else { return }
+        let settingsRowWidth: CGFloat = 300
         let focusOnHoverRowWidth = max(settingsRowWidth, 330)
 
         let hoverEnabledTitle = "Focus on Hover"
@@ -5758,22 +6193,11 @@ final class OnboardingPrimaryButton: NSButton {
         focusBlacklistMenu.delegate = self
         focusBlacklistItem.submenu = focusBlacklistMenu
         self.focusOnHoverBlacklistMenu = focusBlacklistMenu
-        rebuildFocusOnHoverBlacklistMenu()
         focusOnHoverMenu.addItem(focusBlacklistItem)
+    }
 
-        focusOnHoverItem.submenu = focusOnHoverMenu
-
-        let displayOrderItem = NSMenuItem(title: "List Active Display on Top", action: nil, keyEquivalent: "")
-        displayOrderItem.view = SubmenuLabelView.displayOrder()
-        displayOrderItem.state = .on
-        displayOrderItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "display",
-            accessibilityDescription: "List Active Display on Top"
-        ))
-        let displayOrderMenu = NSMenu(title: displayOrderItem.title)
-        displayOrderMenu.autoenablesItems = false
-        displayOrderMenu.delegate = self
-
+    private func populateDisplayOrderMenuIfNeeded(_ displayOrderMenu: NSMenu) {
+        guard displayOrderMenu.items.isEmpty else { return }
         let displayRowWidth: CGFloat = 210
 
         let numericalItem = NSMenuItem(title: DisplayListOrder.numerical.title, action: #selector(selectDisplayListOrder(_:)), keyEquivalent: "")
@@ -5853,82 +6277,15 @@ final class OnboardingPrimaryButton: NSButton {
         lastUsedItem.view = lastUsedRow
         displayOrderRows[.lastUsed] = lastUsedRow
         displayOrderMenu.addItem(lastUsedItem)
+    }
 
-        self.displayOrderMenu = displayOrderMenu
-        displayOrderItem.submenu = displayOrderMenu
-        refreshDisplayOrderMenu()
-
-        let desktopIndicatorAppearanceItem = NSMenuItem(title: "Menu Bar Indicator", action: nil, keyEquivalent: "")
-        desktopIndicatorAppearanceItem.view = SubmenuLabelView.desktopIndicatorAppearance()
-        desktopIndicatorAppearanceItem.state = .on
-        desktopIndicatorAppearanceItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "menubar.rectangle",
-            accessibilityDescription: "Menu Bar Indicator"
-        ))
-        let desktopIndicatorAppearanceMenu = NSMenu(title: "Menu Bar Indicator")
-        desktopIndicatorAppearanceMenu.autoenablesItems = false
-        desktopIndicatorAppearanceMenu.delegate = self
-
-        let tooltipSubmenuWidth: CGFloat = 280
+    private func populateDesktopIndicatorAppearanceMenuIfNeeded(_ desktopIndicatorAppearanceMenu: NSMenu) {
+        guard desktopIndicatorAppearanceMenu.items.isEmpty else { return }
         let desktopTooltipTitle = "Desktop Change Popup"
         let desktopChangeTooltipMenu = NSMenu(title: desktopTooltipTitle)
         desktopChangeTooltipMenu.autoenablesItems = false
         desktopChangeTooltipMenu.delegate = self
         self.desktopChangeTooltipMenu = desktopChangeTooltipMenu
-
-        let tooltipDurationItem = NSMenuItem(title: "Display Duration", action: nil, keyEquivalent: "")
-        let tooltipDurationView = DockSettingSliderView(
-            title: "Display Duration",
-            leadingTitle: "1 sec",
-            trailingTitle: "10 sec",
-            accessibilityLabel: "Popup display duration",
-            accessibilityHelp: "Set how long the desktop change popup remains visible on screen.",
-            width: tooltipSubmenuWidth,
-            helpHeading: "Display Duration",
-            helpTextProvider: {
-                "Controls how long the desktop change popup stays on screen after switching desktops.\n\n• The popup appears centered below the menu bar on the active display.\n• Slide left for a shorter duration or right for a longer duration.\n• Snaps to every second.\n• Default duration in DockAway is 4.0 seconds.\n• Changes apply immediately."
-            }
-        )
-        tooltipDurationView.slider.minValue = DesktopChangeTooltip.minDuration
-        tooltipDurationView.slider.maxValue = DesktopChangeTooltip.maxDuration
-        // Every second. 1 and 10 seconds are the slider's ends, which already
-        // stop and tap there.
-        tooltipDurationView.slider.snapMarkerValues = [2, 3, 4, 5, 6, 7, 8, 9]
-        tooltipDurationView.slider.target = self
-        tooltipDurationView.slider.action = #selector(previewDesktopChangeTooltipDuration(_:))
-        tooltipDurationView.slider.commitHandler = { [weak self] val in
-            let duration = (val * 10).rounded() / 10
-            DesktopChangeTooltip.duration = duration
-            self?.refreshDesktopChangeTooltipMenu()
-        }
-        tooltipDurationItem.view = tooltipDurationView
-        self.desktopChangeTooltipDurationSliderView = tooltipDurationView
-        desktopChangeTooltipMenu.addItem(tooltipDurationItem)
-
-        desktopChangeTooltipMenu.addItem(wideMenuSeparator(
-            width: tooltipSubmenuWidth,
-            leadingInset: 18,
-            trailingInset: 14
-        ))
-
-        let appIconsTitle = "Show App Icons"
-        let appIconsItem = NSMenuItem(title: appIconsTitle, action: nil, keyEquivalent: "")
-        let appIconsRow = DockSettingToggleRowView(
-            title: appIconsTitle,
-            isOn: DesktopChangeTooltip.showsAppIcons,
-            width: tooltipSubmenuWidth,
-            leadingInset: 18,
-            trailingInset: 12
-        ) { [weak self] enabled in
-            DesktopChangeTooltip.showsAppIcons = enabled
-            self?.desktopChangeTooltip.resetPanel()
-            self?.refreshDesktopChangeTooltipMenu()
-        }
-        appIconsRow.autoresizingMask = [.width]
-        appIconsItem.view = appIconsRow
-        self.desktopChangeTooltipAppIconsRowView = appIconsRow
-        desktopChangeTooltipMenu.addItem(appIconsItem)
-
         for appearance in [DesktopIndicatorAppearance.systemText] {
             let item = NSMenuItem()
             item.tag = -105
@@ -5998,9 +6355,8 @@ final class OnboardingPrimaryButton: NSButton {
                 hasSubmenu: true
             ) { [weak self] enabled in
                 UserDefaults.standard.set(enabled, forKey: DesktopChangeTooltip.preferenceKey)
-                if !enabled {
-                    self?.desktopChangeTooltip.dismiss()
-                }
+                self?.desktopChangeTooltip.setEnabled(enabled)
+                self?.refreshDesktopBoundarySwipeObserver()
                 self?.refreshDesktopChangeTooltipMenu()
                 self?.refreshDesktopIndicatorAppearanceMenu()
             }
@@ -6195,19 +6551,67 @@ final class OnboardingPrimaryButton: NSButton {
                 desktopIndicatorAppearanceMenu.addItem(separatorItem)
             }
         }
-        desktopIndicatorAppearanceItem.submenu = desktopIndicatorAppearanceMenu
+    }
 
-        let missionControlItem = NSMenuItem(title: "Mission Control", action: nil, keyEquivalent: "")
-        missionControlItem.view = SubmenuLabelView.missionControl()
-        missionControlItem.state = .on
-        missionControlItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "rectangle.3.group",
-            accessibilityDescription: "Mission Control"
+    private func populateDesktopChangeTooltipMenuIfNeeded(_ desktopChangeTooltipMenu: NSMenu) {
+        guard desktopChangeTooltipMenu.items.isEmpty else { return }
+        let tooltipSubmenuWidth: CGFloat = 280
+        let tooltipDurationItem = NSMenuItem(title: "Display Duration", action: nil, keyEquivalent: "")
+        let tooltipDurationView = DockSettingSliderView(
+            title: "Display Duration",
+            leadingTitle: "1 sec",
+            trailingTitle: "10 sec",
+            accessibilityLabel: "Popup display duration",
+            accessibilityHelp: "Set how long the desktop change popup remains visible on screen.",
+            width: tooltipSubmenuWidth,
+            helpHeading: "Display Duration",
+            helpTextProvider: {
+                "Controls how long the desktop change popup stays on screen after switching desktops.\n\n• The popup appears centered below the menu bar on the active display.\n• Slide left for a shorter duration or right for a longer duration.\n• Snaps to every second.\n• Default duration in DockAway is 4.0 seconds.\n• Changes apply immediately."
+            }
+        )
+        tooltipDurationView.slider.minValue = DesktopChangeTooltip.minDuration
+        tooltipDurationView.slider.maxValue = DesktopChangeTooltip.maxDuration
+        // Every second. 1 and 10 seconds are the slider's ends, which already
+        // stop and tap there.
+        tooltipDurationView.slider.snapMarkerValues = [2, 3, 4, 5, 6, 7, 8, 9]
+        tooltipDurationView.slider.target = self
+        tooltipDurationView.slider.action = #selector(previewDesktopChangeTooltipDuration(_:))
+        tooltipDurationView.slider.commitHandler = { [weak self] val in
+            let duration = (val * 10).rounded() / 10
+            DesktopChangeTooltip.duration = duration
+            self?.refreshDesktopChangeTooltipMenu()
+        }
+        tooltipDurationItem.view = tooltipDurationView
+        self.desktopChangeTooltipDurationSliderView = tooltipDurationView
+        desktopChangeTooltipMenu.addItem(tooltipDurationItem)
+
+        desktopChangeTooltipMenu.addItem(wideMenuSeparator(
+            width: tooltipSubmenuWidth,
+            leadingInset: 18,
+            trailingInset: 14
         ))
-        let missionControlMenu = NSMenu(title: "Mission Control")
-        missionControlMenu.delegate = self
-        missionControlMenu.autoenablesItems = false
 
+        let appIconsTitle = "Show App Icons"
+        let appIconsItem = NSMenuItem(title: appIconsTitle, action: nil, keyEquivalent: "")
+        let appIconsRow = DockSettingToggleRowView(
+            title: appIconsTitle,
+            isOn: DesktopChangeTooltip.showsAppIcons,
+            width: tooltipSubmenuWidth,
+            leadingInset: 18,
+            trailingInset: 12
+        ) { [weak self] enabled in
+            DesktopChangeTooltip.showsAppIcons = enabled
+            self?.desktopChangeTooltip.resetPanel()
+            self?.refreshDesktopChangeTooltipMenu()
+        }
+        appIconsRow.autoresizingMask = [.width]
+        appIconsItem.view = appIconsRow
+        self.desktopChangeTooltipAppIconsRowView = appIconsRow
+        desktopChangeTooltipMenu.addItem(appIconsItem)
+    }
+
+    private func populateMissionControlMenuIfNeeded(_ missionControlMenu: NSMenu) {
+        guard missionControlMenu.items.isEmpty else { return }
         let expandTitle = "Auto-Expand Desktop Strip"
         let instantCloseTitle = "Show Desktop Close Buttons Instantly"
         let closeWindowsTitle = "Close Windows in Mission Control"
@@ -6277,32 +6681,11 @@ final class OnboardingPrimaryButton: NSButton {
         }
         keyboardItem.view = keyboardRowView
         missionControlMenu.addItem(keyboardItem)
-        missionControlItem.submenu = missionControlMenu
-        dockAwaySettingsMenu.addItem(desktopIndicatorAppearanceItem)
-        dockAwaySettingsMenu.addItem(displayOrderItem)
-        dockAwaySettingsMenu.addItem(missionControlItem)
-        dockAwaySettingsMenu.addItem(focusOnHoverItem)
+    }
 
-        let extrasItem = NSMenuItem(title: "Extras", action: nil, keyEquivalent: "")
-        extrasItem.view = DockAwayMenuRowView(
-            title: "Extras",
-            icon: NSImage(
-                systemSymbolName: "ellipsis.circle",
-                accessibilityDescription: "Extras"
-            ),
-            hasSubmenu: true,
-            leadingInset: 12,
-            titleLeadingAdjustment: 0,
-            width: settingsRowWidth
-        )
-        extrasItem.state = .on
-        extrasItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "ellipsis.circle",
-            accessibilityDescription: "Extras"
-        ))
-        let extrasMenu = NSMenu(title: "Extras")
-        extrasMenu.autoenablesItems = false
-
+    private func populateExtrasMenuIfNeeded(_ extrasMenu: NSMenu) {
+        guard extrasMenu.items.isEmpty else { return }
+        let settingsRowWidth: CGFloat = 300
         let mutedSoundTitle = "Show Sound Icon When Muted"
         let mutedSoundItem = NSMenuItem(title: mutedSoundTitle, action: nil, keyEquivalent: "")
         let mutedSoundRow = DockSettingPersistenceRowView(
@@ -6598,7 +6981,7 @@ final class OnboardingPrimaryButton: NSButton {
                 let fdaNote = WallpaperAccessExplanation.macOSSupportsGranularFullDiskAccess
                     ? "• Some wallpaper apps keep their wallpapers in their own private folder, which requires Full Disk Access (which you can allow for just that folder). The first time that keeps the menu bar from turning black, DockAway explains why."
                     : "• Some wallpaper apps keep their wallpapers in their own private folder, which DockAway can only read with Full Disk Access. The first time that keeps the menu bar from turning black, DockAway explains why."
-                return "Turns the menu bar black while a window fills the screen, so it blends into the window instead of showing your wallpaper.\n\n• Works on each display with its own menu bar.\n• To keep the menu bar text white on lighter wallpapers, DockAway uses a copy of your wallpaper with a black band at the top while the window fills the screen, then puts your wallpaper back.\n• Dynamic and aerial wallpapers can't be copied, so their menu bar text keeps the color macOS picks.\n• If your wallpaper is in a place macOS asks about, such as your Downloads folder, DockAway explains why it needs to read it before macOS asks.\n\(fdaNote)\n• Until DockAway can read your wallpaper, \"Allow Wallpaper Access\" appears below this option.\n• Full screen apps are unaffected, since macOS hides the menu bar there."
+                return "Turns the menu bar black while one or more windows fill the screen (including side-by-side tiled windows), so it blends into them instead of showing your wallpaper.\n\n• Works on each display with its own menu bar.\n• To keep the menu bar text white on lighter wallpapers, DockAway uses a copy of your wallpaper with a black band at the top while the window fills the screen, then puts your wallpaper back.\n• Dynamic and aerial wallpapers can't be copied, so their menu bar text keeps the color macOS picks.\n• If your wallpaper is in a place macOS asks about, such as your Downloads folder, DockAway explains why it needs to read it before macOS asks.\n\(fdaNote)\n• Until DockAway can read your wallpaper, \"Allow Wallpaper Access\" appears below this option.\n• Full screen apps are unaffected, since macOS hides the menu bar there."
             }
         ) { [weak self] enabled in
             self?.setMenuBarBlackoutEnabled(enabled)
@@ -6689,29 +7072,15 @@ final class OnboardingPrimaryButton: NSButton {
             guard let view = item.view, view.frame.width < extrasRowWidth else { continue }
             view.setFrameSize(NSSize(width: extrasRowWidth, height: view.frame.height))
         }
-        extrasItem.submenu = extrasMenu
-        dockAwaySettingsMenu.addItem(extrasItem)
+        screenshotClipboardManager.updateThumbnailSuppression()
+        screenshotClipboardManager.validateWatchedDirectory()
+        refreshMenuBarBlackoutAccessRow()
+        refreshKeyboardLightTimeoutMenu()
+    }
 
-        let advancedItem = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
-        advancedItem.view = DockAwayMenuRowView(
-            title: "Advanced",
-            icon: NSImage(
-                systemSymbolName: "gearshape.2",
-                accessibilityDescription: "Advanced"
-            ),
-            hasSubmenu: true,
-            leadingInset: 12,
-            titleLeadingAdjustment: 0,
-            width: settingsRowWidth
-        )
-        advancedItem.state = .on
-        advancedItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "gearshape.2",
-            accessibilityDescription: "Advanced"
-        ))
-        let advancedMenu = NSMenu(title: "Advanced")
-        advancedMenu.autoenablesItems = false
-
+    private func populateAdvancedMenuIfNeeded(_ advancedMenu: NSMenu) {
+        guard advancedMenu.items.isEmpty else { return }
+        let settingsRowWidth: CGFloat = 300
         let webAppsTitle = "Open Web Apps & Finder on Active Desktop"
         let webAppsItem = NSMenuItem(title: webAppsTitle, action: nil, keyEquivalent: "")
         let advancedRowWidth = ceil(
@@ -6729,9 +7098,9 @@ final class OnboardingPrimaryButton: NSButton {
             helpHeading: webAppsTitle,
             helpTextProvider: {
                 if !DockAwayBridgedSpaceOperationsAvailable() {
-                    return "Centers Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your active display.\n\n• Automatically places newly opened windows on your active display.\n• Note: On macOS 27.3+, Apple restricts moving existing windows across Spaces, so cross-desktop relocation is unavailable."
+                    return "Opens closed Chromium browsers (Google Chrome, Brave, Edge, etc.) on your current desktop and centers Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your active display.\n\n• Launches closed Chromium browsers without pulling you back to their previous desktop.\n• Automatically places newly opened windows on your active display.\n• Note: On macOS 27.3+, Apple restricts moving existing windows across Spaces, so cross-desktop relocation is unavailable."
                 }
-                return "Opens Chromium web apps (Google Maps, Messages, etc.) and Finder/Trash windows on your current desktop and display instead of grouping or opening them on another monitor.\n\n• Prevents web apps and Finder from pulling you away to a different Space or monitor.\n• Automatically places newly opened windows where your mouse is.\n• Centers the window cleanly on your active display."
+                return "Opens closed Chromium browsers (Google Chrome, Brave, Edge, etc.), Chromium web apps (Google Maps, Messages, etc.), and Finder/Trash windows on your current desktop and display instead of pulling you to a previous Space or another monitor.\n\n• Launches closed Chromium browsers without pulling you back to their previous desktop.\n• Prevents web apps and Finder from pulling you away to a different Space or monitor.\n• Centers newly opened windows cleanly on your active display."
             }
         ) { [weak self] enabled in
             ChromiumWebAppPlacementController.isEnabled = enabled
@@ -6742,57 +7111,30 @@ final class OnboardingPrimaryButton: NSButton {
         webAppsItem.view = webAppsRow
         self.chromiumWebAppPlacementRowView = webAppsRow
         advancedMenu.addItem(webAppsItem)
+    }
 
-        advancedItem.submenu = advancedMenu
-        dockAwaySettingsMenu.addItem(advancedItem)
-
-        dockAwaySettingsItem.submenu = dockAwaySettingsMenu
-        self.desktopIndicatorAppearanceMenu = desktopIndicatorAppearanceMenu
-        refreshDesktopIndicatorAppearanceMenu()
-        menu.addItem(dockAwaySettingsItem)
-
-        let aboutMenuItem = NSMenuItem(title: "About DockAway", action: #selector(showAbout), keyEquivalent: "")
-        aboutMenuItem.target = self
-        let aboutRowView = DockAwayMenuRowView(
-            title: "About",
-            leadingInset: 12,
-            titleLeadingAdjustment: 2,
-            actionHandler: { [weak self] in
-                self?.showAbout()
-            }
-        )
-        // The version you have, in gray at the trailing edge.
-        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-            aboutRowView.detail = "v\(version)"
-            aboutRowView.setAccessibilityLabel("About DockAway, version \(version)")
-        }
-        aboutMenuItem.view = aboutRowView
-        menu.addItem(aboutMenuItem)
-
-        let quitMenuItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
-        quitMenuItem.target = self
-        quitMenuItem.state = .on
-        quitMenuItem.onStateImage = menuIcon(from: NSImage(
-            systemSymbolName: "power",
-            accessibilityDescription: "Quit DockAway"
-        ))
-        quitMenuItem.view = DockAwayMenuRowView(
-            title: "Quit",
-            icon: NSImage(
-                systemSymbolName: "power",
-                accessibilityDescription: "Quit DockAway"
-            ),
-            shortcut: "⌘Q",
-            leadingInset: 12,
-            titleLeadingAdjustment: 2,
-            actionHandler: { [weak self] in
-                self?.quit()
-            }
-        )
-        menu.addItem(quitMenuItem)
-
-        installDesktopMenuDelegates(in: menu)
-        statusItem.menu = menu
+    private func pruneLazySubmenus() {
+        blacklistMenu?.removeAllItems()
+        focusOnHoverBlacklistMenu?.removeAllItems()
+        desktopChangeTooltipMenu?.removeAllItems()
+        desktopIndicatorAppearanceMenu?.removeAllItems()
+        keyboardNavigationMenu?.removeAllItems()
+        displayOrderMenu?.removeAllItems()
+        missionControlMenu?.removeAllItems()
+        focusOnHoverMenu?.removeAllItems()
+        extrasMenu?.removeAllItems()
+        advancedMenu?.removeAllItems()
+        updateFrequencyMenu?.removeAllItems()
+        dockSettingsMenu?.removeAllItems()
+        dockAwaySettingsMenu?.removeAllItems()
+        dockSettingsPersistenceItems.removeAll()
+        keyboardNavigationRowViews.removeAll()
+        keyboardNavigationHandToggleRows.removeAll()
+        rightOptionArrowSwitchRowView = nil
+        rightOptionSlashDeleteRowView = nil
+        displayOrderRows.removeAll()
+        keyboardLightTimeoutChoiceRows.removeAll()
+        desktopIndicatorPreviewContext = nil
     }
 
     // MARK: - Desktop Manager Setting
@@ -6876,11 +7218,13 @@ final class OnboardingPrimaryButton: NSButton {
     private func setTeleportCursorEnabled(_ enabled: Bool) {
         isTeleportCursorEnabled = enabled
         teleportCursorRowView?.setOn(enabled)
+        cursorTeleportManager?.refreshConfiguration()
     }
 
     private func setTeleportWindowMoveEnabled(_ enabled: Bool) {
         isTeleportWindowMoveEnabled = enabled
         teleportWindowMoveRowView?.setOn(enabled)
+        cursorTeleportManager?.refreshConfiguration()
     }
 
     private func setKeyboardNavigationEnabled(_ enabled: Bool) {
@@ -6897,6 +7241,7 @@ final class OnboardingPrimaryButton: NSButton {
         } else {
             openShortcutHotKey?.disable()
         }
+        refreshRightOptionArrowSpaceSwitchController()
         refreshKeyboardNavigationMenu()
     }
 
@@ -6935,6 +7280,10 @@ final class OnboardingPrimaryButton: NSButton {
             let handEnabled = row.hand == .rightHand ? rightHandEnabled : leftHandEnabled
             row.setControlEnabled(isEnabled && handEnabled)
         }
+        rightOptionArrowSwitchRowView?.setOn(KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled)
+        rightOptionArrowSwitchRowView?.setControlEnabled(isEnabled && rightHandEnabled)
+        rightOptionSlashDeleteRowView?.setOn(KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled)
+        rightOptionSlashDeleteRowView?.setControlEnabled(isEnabled && rightHandEnabled)
         resetKeyboardControlsRowView?.setControlEnabled(isEnabled)
     }
 
@@ -6983,7 +7332,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func refreshDisplayOrderMenu() {
-        guard displayOrderMenu != nil else { return }
+        guard let displayOrderMenu, !displayOrderMenu.items.isEmpty else { return }
         let screenCount = max(NSScreen.screens.count, desktopDisplaySections.count)
         let hasThreeOrMore = screenCount >= 3
         let current = DisplayListOrder.current
@@ -7070,10 +7419,25 @@ final class OnboardingPrimaryButton: NSButton {
     /// Watches for Sound to be set back to Show When Active, and waits for two
     /// checks in a row to agree so a passing value can't turn it on. Reading
     /// the setting is a quick local lookup, so every second costs nothing.
+    private func pauseMutedSoundReturnTimer() {
+        mutedSoundReturnTimer?.invalidate()
+        mutedSoundReturnTimer = nil
+    }
+
+    private func resumeMutedSoundReturnTimerIfNeeded() {
+        guard automaticSuspensionReasons.isEmpty,
+              UserDefaults.standard.bool(forKey: Self.mutedSoundAwaitingReturnKey),
+              !UserDefaults.standard.bool(forKey: MutedVolumeMenuBarController.preferenceKey),
+              mutedSoundReturnTimer == nil else { return }
+        watchForMutedSoundReturn()
+    }
+
     private func watchForMutedSoundReturn() {
         UserDefaults.standard.set(true, forKey: Self.mutedSoundAwaitingReturnKey)
         mutedSoundReturnTimer?.invalidate()
+        mutedSoundReturnTimer = nil
         mutedSoundReturnReads = 0
+        guard automaticSuspensionReasons.isEmpty else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -7216,12 +7580,12 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func refreshForceClickMiddleClickController() {
-        forceClickMiddleClickController.setEnabled(
-            UserDefaults.standard.bool(forKey: ForceClickMiddleClickController.preferenceKey)
-                && accessibilityAccessGranted
-                && inputMonitoringAccessGranted
-                && dockAwayEnabled
-        )
+        let enabled = UserDefaults.standard.bool(forKey: ForceClickMiddleClickController.preferenceKey)
+            && accessibilityAccessGranted
+            && inputMonitoringAccessGranted
+            && dockAwayEnabled
+            && automaticSuspensionReasons.isEmpty
+        forceClickMiddleClickController.setEnabled(enabled)
     }
 
     private func setFinderDeleteKeyEnabled(_ enabled: Bool) {
@@ -7523,7 +7887,7 @@ final class OnboardingPrimaryButton: NSButton {
             ),
             OnboardingExtrasOption(
                 title: "Black Out Menu Bar for Filled Screens",
-                detail: "Blacks out the menu bar while a window fills the screen",
+                detail: "Blacks out the menu bar while windows fill the screen",
                 control: .toggle(isOn: { defaults.bool(forKey: MenuBarBlackoutController.preferenceKey) },
                                  setOn: { [weak self] in self?.setMenuBarBlackoutEnabled($0, fromOnboarding: true) }),
                 enabledNote: OnboardingExtrasOption.DisclosureNote(
@@ -7570,6 +7934,7 @@ final class OnboardingPrimaryButton: NSButton {
         desktopManagerRowView?.setOn(isDesktopManagerEnabled)
         refreshDesktopChangeTooltipMenu()
         keepMenuOpenOnDesktopSwitchRowView?.setOn(keepMenuOpenOnDesktopSwitch)
+        keepMenuOpenOnNewDesktopRowView?.setOn(keepMenuOpenOnNewDesktop)
         teleportCursorRowView?.setOn(isTeleportCursorEnabled)
         teleportWindowMoveRowView?.setOn(isTeleportWindowMoveEnabled)
         lockSoundRowView?.setOn(UserDefaults.standard.bool(forKey: LockscreenSoundPlayer.Event.lock.preferenceKey))
@@ -7641,6 +8006,18 @@ final class OnboardingPrimaryButton: NSButton {
         )
     }
 
+    private func refreshRightOptionArrowSpaceSwitchController() {
+        let baseEnabled = dockAwayEnabled
+            && accessibilityAccessGranted
+            && automaticSuspensionReasons.isEmpty
+            && KeyboardNavigationPreferences.isEnabled
+            && KeyboardNavigationPreferences.isRightHandEnabled
+        rightOptionArrowSpaceSwitchController.configure(
+            allowsSwitch: baseEnabled && KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled,
+            allowsDelete: baseEnabled && KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled
+        )
+    }
+
     private func refreshQuickLookCopyOrientationManager() {
         quickLookCopyOrientationManager.setEnabled(
             UserDefaults.standard.bool(
@@ -7669,28 +8046,29 @@ final class OnboardingPrimaryButton: NSButton {
         focusOnHoverRaiseRowView?.setControlEnabled(enabled, updateMenuItem: false)
         focusOnHoverDelaySliderView?.slider.isEnabled = enabled
         let delay = FocusOnHoverController.delay
-        let delayText: String
-        if delay < 0.005 {
-            delayText = "Instant"
-        } else if delay < 1 {
-            delayText = "\(Int((delay * 1_000).rounded())) ms"
-        } else {
-            delayText = String(format: "%.1f sec", delay)
+        focusOnHoverDelaySliderView?.setValue(
+            delay,
+            displayText: Self.formatFocusOnHoverDelay(delay)
+        )
+    }
+
+    private static func formatFocusOnHoverDelay(_ delay: TimeInterval) -> String {
+        let hundredths = Int((max(0, delay) * 100).rounded())
+        if hundredths == 0 {
+            return "Instant"
         }
-        focusOnHoverDelaySliderView?.setValue(delay, displayText: delayText)
+        let rounded = Double(hundredths) / 100
+        if hundredths % 10 == 0 {
+            return String(format: "%.1f sec", rounded)
+        }
+        return String(format: "%.2f sec", rounded)
     }
 
     @objc private func previewFocusOnHoverDelay(_ sender: NSSlider) {
-        let delay = sender.doubleValue
-        let text: String
-        if delay < 0.005 {
-            text = "Instant"
-        } else if delay < 1 {
-            text = "\(Int((delay * 1_000).rounded())) ms"
-        } else {
-            text = String(format: "%.1f sec", delay)
-        }
-        focusOnHoverDelaySliderView?.setValue(delay, displayText: text)
+        focusOnHoverDelaySliderView?.setValue(
+            sender.doubleValue,
+            displayText: Self.formatFocusOnHoverDelay(sender.doubleValue)
+        )
     }
 
     /// Minimize and hide exclude each other. Cycle combines with either one,
@@ -7916,7 +8294,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func refreshDesktopIndicatorAppearanceMenu() {
-        guard let menu = desktopIndicatorAppearanceMenu else { return }
+        guard let menu = desktopIndicatorAppearanceMenu, !menu.items.isEmpty else { return }
         if indicatorLayout == .singleDisplay {
             indicatorEditingDisplay = nil
         } else if let selected = indicatorEditingDisplay,
@@ -8232,6 +8610,8 @@ final class OnboardingPrimaryButton: NSButton {
         dockRestartGeneration += 1
         fourFingersDown = false
         fourFingerStartedInMissionControl = false
+        pendingSwipeEndRefreshWorkItem?.cancel()
+        pendingSwipeEndRefreshWorkItem = nil
         dockWatcher?.stop()
         multitouch.stop()
         refreshRestartDockAction()
@@ -8704,8 +9084,21 @@ final class OnboardingPrimaryButton: NSButton {
         }
     }
 
+    @discardableResult
+    private func ensureUpdaterController() -> SPUStandardUpdaterController {
+        if let updaterController { return updaterController }
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: self,
+            userDriverDelegate: self
+        )
+        updaterController = controller
+        updateMenuItem?.target = controller
+        return controller
+    }
+
     private func refreshUpdateFrequencyMenu() {
-        guard let updateFrequencyMenu, let updaterController else { return }
+        guard let updateFrequencyMenu, !updateFrequencyMenu.items.isEmpty else { return }
 
         let checksAtLaunch = UserDefaults.standard.bool(
             forKey: Self.checkForUpdatesAtLaunchKey
@@ -8714,10 +9107,22 @@ final class OnboardingPrimaryButton: NSButton {
         (checkForUpdatesAtLaunchItem?.view as? DockSettingPersistenceRowView)?
             .setOn(checksAtLaunch)
 
-        let updater = updaterController.updater
-        let automaticChecksEnabled = updater.automaticallyChecksForUpdates
-        let currentInterval = updater.updateCheckInterval
-        autoUpdateRowView?.setOn(updater.automaticallyDownloadsUpdates)
+        let automaticChecksEnabled: Bool
+        let currentInterval: TimeInterval
+        let autoDownloads: Bool
+        if let updater = updaterController?.updater {
+            automaticChecksEnabled = updater.automaticallyChecksForUpdates
+            currentInterval = updater.updateCheckInterval
+            autoDownloads = updater.automaticallyDownloadsUpdates
+        } else {
+            let defaults = UserDefaults.standard
+            automaticChecksEnabled = defaults.object(forKey: "SUEnableAutomaticChecks") == nil
+                ? true
+                : defaults.bool(forKey: "SUEnableAutomaticChecks")
+            currentInterval = defaults.double(forKey: "SUScheduledCheckInterval")
+            autoDownloads = defaults.bool(forKey: "SUAutomaticallyUpdate")
+        }
+        autoUpdateRowView?.setOn(autoDownloads)
 
         for item in updateFrequencyMenu.items {
             guard !item.isSeparatorItem, !(item.view is WideMenuSeparatorView) else { continue }
@@ -8733,9 +9138,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func selectUpdateFrequency(_ frequency: UpdateFrequency) {
-        guard let updaterController else { return }
-
-        let updater = updaterController.updater
+        let updater = ensureUpdaterController().updater
         if frequency == .manualOnly {
             updater.automaticallyChecksForUpdates = false
         } else {
@@ -8746,7 +9149,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func setAutoUpdate(_ enabled: Bool) {
-        updaterController?.updater.automaticallyDownloadsUpdates = enabled
+        ensureUpdaterController().updater.automaticallyDownloadsUpdates = enabled
         refreshUpdateFrequencyMenu()
     }
 
@@ -8760,7 +9163,7 @@ final class OnboardingPrimaryButton: NSButton {
             return
         }
 
-        let updater = updaterController.updater
+        let updater = ensureUpdaterController().updater
         if updater.automaticallyChecksForUpdates || updater.automaticallyDownloadsUpdates {
             // Preserve Sparkle's automatic-download/install preference. With
             // "Auto Update" on, a launch check installs what it finds even
@@ -9448,7 +9851,7 @@ final class OnboardingPrimaryButton: NSButton {
 
     private func clearBlacklist() {
         saveIgnoredWindowBundleIdentifiers([])
-        for item in blacklistMenu.items {
+        for item in blacklistMenu?.items ?? [] {
             guard
                 item.representedObject is String,
                 let rowView = item.view as? DockSettingPersistenceRowView
@@ -9505,7 +9908,7 @@ final class OnboardingPrimaryButton: NSButton {
         }
 
         if dockAwayEnabled,
-           !accessibilityAccessGranted || !inputMonitoringAccessGranted {
+           permissionSetupInProgress || !accessibilityAccessGranted || !inputMonitoringAccessGranted {
             statusItem.menu?.cancelTracking()
             DispatchQueue.main.async { [weak self] in
                 self?.requestAccessibilityPermission(userInitiated: true)
@@ -9521,6 +9924,7 @@ final class OnboardingPrimaryButton: NSButton {
             dockWatcher?.stop()
             multitouch.stop()
             applyPauseStateToFeatures()
+            updatePermissionHealthTimerState()
             updateDockAwayMenuState()
             restoreDockState()
             applyStatusIcon(dockVisible: isDockCurrentlyVisible())
@@ -9529,6 +9933,7 @@ final class OnboardingPrimaryButton: NSButton {
             dockAwayEnabled = true
             UserDefaults.standard.removeObject(forKey: Self.dockAwayPausedKey)
             applyPauseStateToFeatures()
+            updatePermissionHealthTimerState()
             requestAccessibilityPermission(userInitiated: true)
             startupDockRestart.requestIfReady()
             updateDockAwayMenuState()
@@ -9546,9 +9951,15 @@ final class OnboardingPrimaryButton: NSButton {
 
         if !running {
             // Nothing stays mid-swipe after the swipe detection stops.
-            trackpadFingerCount = 0
+            pendingSwipeEndRefreshWorkItem?.cancel()
+            pendingSwipeEndRefreshWorkItem = nil
             desktopSwipeContactsActive = false
+            desktopSwipeStartSnapshot = nil
+            desktopBoundarySwipeHandledForCurrentGesture = false
+            dockSwipeStartSnapshot = nil
+            dockSwipeHandledForCurrentGesture = false
             desktopChangeTooltip.desktopGestureContactsChanged(0)
+            desktopChangeTooltip.desktopDockSwipeChanged(active: false)
             menuBarBlackoutController.desktopGestureContactsChanged(0)
             desktopChangeTooltip.dismiss()
         }
@@ -9558,6 +9969,8 @@ final class OnboardingPrimaryButton: NSButton {
         refreshChromiumWebAppPlacementController()
         refreshForceClickMiddleClickController()
         refreshFinderDeleteKeyController()
+        refreshRightOptionArrowSpaceSwitchController()
+        refreshDesktopBoundarySwipeObserver()
         refreshGreenButtonFillController()
         refreshQuickLookCopyOrientationManager()
         running ? cursorTeleportManager?.start() : cursorTeleportManager?.stop()
@@ -9605,7 +10018,7 @@ final class OnboardingPrimaryButton: NSButton {
             inactiveActionTitle: permissionRecoveryRequired
                 && dockAwayEnabled
                 ? permissionActionTitle
-                : "Resume DockAway",
+                : (permissionSetupInProgress && dockAwayEnabled ? "Show Setup" : "Resume DockAway"),
             warning: dockShortcutWarningVisible || multitouchWarningVisible,
             warningTitle: dockShortcutWarningVisible ? "Dock Shortcut Required" : "No Multitouch Support:",
             warningDetail: dockShortcutWarningVisible ? (dockShortcutWarning ?? "") : "4-finger gestures off",
@@ -9626,10 +10039,10 @@ final class OnboardingPrimaryButton: NSButton {
     private static let statusHeaderHeight: CGFloat = 56
 
     private func desktopTileIcon(for app: NSRunningApplication) -> NSImage? {
-        let cacheKey = app.bundleURL?.path ?? "pid:\(app.processIdentifier)"
-        if let cached = desktopTileIconCache[cacheKey] { return cached }
+        let cacheKey = (app.bundleURL?.path ?? "pid:\(app.processIdentifier)") as NSString
+        if let cached = desktopTileIconCache.object(forKey: cacheKey) { return cached }
         guard let image = drawDesktopTileIcon(for: app) else { return nil }
-        desktopTileIconCache[cacheKey] = image
+        desktopTileIconCache.setObject(image, forKey: cacheKey)
         return image
     }
 
@@ -9759,6 +10172,7 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func refreshDesktopTiles() {
+        dockWatcher?.invalidateDesktopSelectionCache()
         let displayID = statusItem.button?.window?.screen?.displayID ?? CGMainDisplayID()
         desktopTileSnapshot = dockWatcher?.desktopSelection(on: displayID)
         let screens = NSScreen.screens.sorted { lhs, rhs in
@@ -9769,6 +10183,9 @@ final class OnboardingPrimaryButton: NSButton {
             if priority(lhs) != priority(rhs) { return priority(lhs) < priority(rhs) }
             return lhs.frame.minX == rhs.frame.minX ? lhs.frame.minY < rhs.frame.minY : lhs.frame.minX < rhs.frame.minX
         }
+        let previousSpaceByDisplay = Dictionary(
+            uniqueKeysWithValues: desktopDisplaySections.map { ($0.snapshot.displayID, $0.snapshot.currentID) }
+        )
         var seenSpaces = Set<UInt64>()
         desktopDisplaySections = screens.enumerated().compactMap { index, screen in
             guard let id = screen.displayID,
@@ -9798,22 +10215,35 @@ final class OnboardingPrimaryButton: NSButton {
             Self.desktopChangeDestination(section.snapshot, spaceID: section.snapshot.currentID,
                                           displayName: section.name)
         }
+        let directions = Dictionary(uniqueKeysWithValues: desktopDisplaySections.map { section in
+            (
+                section.snapshot.displayID,
+                DesktopChangeDirection.between(
+                    previous: previousSpaceByDisplay[section.snapshot.displayID],
+                    current: section.snapshot.currentID,
+                    in: section.snapshot.orderedSpaceIDs
+                )
+            )
+        })
         desktopChangeTooltip.update(
             destinations,
-            preferredDisplayID: activeDisplayID
+            preferredDisplayID: activeDisplayID,
+            directions: directions
         ) { [weak self] in
             self?.desktopChangePillCanPresent() ?? false
         }
         if let current = destinations.first(where: { $0.displayID == activeDisplayID }) ?? destinations.first {
             desktopChangeTooltip.prepare(for: current)
         }
-        prefetchDesktopSwipeIcons()
+        if !statusMenuIsOpen {
+            prefetchDesktopSwipeIcons()
+        }
         recordDisplayUsage(activeDisplayID)
         let keys = desktopDisplaySections.map { indicatorDisplayKey($0.snapshot.displayID) }
         let order = DisplayListOrder.current.indices(keys: keys, active: indicatorDisplayKey(activeDisplayID),
             recent: UserDefaults.standard.stringArray(forKey: DisplayListOrder.historyKey) ?? [])
         let orderedSections = order.map { desktopDisplaySections[$0] }
-        if isDesktopManagerEnabled {
+        if isDesktopManagerEnabled, statusMenuIsOpen || desktopTilesView?.isAnimatingVisibility == true {
             if desktopTilesView?.hasActiveDesktopGesture != true {
                 desktopTilesView?.update(orderedSections, showLabels: screens.count > 1,
                     enabled: !desktopSwitcher.isSwitching && !desktopCreationInProgress,
@@ -9851,6 +10281,7 @@ final class OnboardingPrimaryButton: NSButton {
         !isQuitting && monitoringShouldRun && !statusMenuIsOpen
             && !permissionSetupInProgress && startedPopover == nil
             && dockWatcher?.isMissionControlActive != true
+            && dockWatcher?.suppressMissionControlAssistants != true
             && !desktopSwitcher.isSwitching
             && !desktopCreationInProgress
     }
@@ -9890,6 +10321,172 @@ final class OnboardingPrimaryButton: NSButton {
         })
     }
 
+    private func refreshDesktopBoundarySwipeObserver() {
+        let pillEnabled = UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey)
+        let shouldWatch = dockAwayEnabled
+            && automaticSuspensionReasons.isEmpty
+            && accessibilityAccessGranted
+            && inputMonitoringAccessGranted
+            && pillEnabled
+        multitouch.setWatchesHorizontalSwipe(shouldWatch)
+        guard shouldWatch else {
+            stopDesktopBoundarySwipeObserver()
+            return
+        }
+        guard dockSwipeEventTap == nil else { return }
+        dockSwipeEventTap = EventTap(
+            events: [],
+            rawEventTypes: [DesktopSwipePreview.dockSwipeEventType],
+            options: .listenOnly
+        ) { [weak self] type, event in
+            guard let self else { return false }
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                self.dockSwipeStartSnapshot = nil
+                self.dockSwipeHandledForCurrentGesture = false
+                self.desktopChangeTooltip.desktopDockSwipeChanged(active: false)
+                return false
+            }
+            guard let subtypeField = CGEventField(rawValue: 110),
+                  let motionField = CGEventField(rawValue: 123),
+                  let progressField = CGEventField(rawValue: 124),
+                  let phaseField = CGEventField(rawValue: 132),
+                  let signal = DesktopSwipePreview.dockSwipeSignal(
+                      eventTypeRaw: type.rawValue,
+                      userData: event.getIntegerValueField(.eventSourceUserData),
+                      subtype: event.getIntegerValueField(subtypeField),
+                      motion: event.getIntegerValueField(motionField),
+                      progress: event.getDoubleValueField(progressField),
+                      phase: event.getIntegerValueField(phaseField),
+                      ignoredEventTag: DesktopSwitcher.eventTag
+                  ) else { return false }
+            switch signal {
+            case .began:
+                self.dockSwipeHandledForCurrentGesture = false
+                self.dockSwipeStartSnapshot = self.desktopSwipeStartSnapshot
+                    ?? self.captureLiveSwipeStartSnapshot(prefetchBoundaryCurrent: true)
+                self.desktopChangeTooltip.desktopDockSwipeChanged(active: true)
+            case .horizontal(let forward, let ended):
+                let startSnapshot = self.desktopSwipeStartSnapshot ?? self.dockSwipeStartSnapshot
+                if !ended {
+                    self.desktopChangeTooltip.desktopDockSwipeChanged(active: true)
+                    let isBoundary = startSnapshot.map {
+                        DesktopSwipePreview.isBoundarySwipe(
+                            in: $0.orderedSpaceIDs,
+                            from: $0.currentID,
+                            forward: forward
+                        )
+                    } ?? false
+                    if !isBoundary {
+                        self.desktopChangeTooltip.desktopHorizontalSwipeStarted()
+                    }
+                }
+                if !self.dockSwipeHandledForCurrentGesture && !self.desktopBoundarySwipeHandledForCurrentGesture {
+                    self.dockSwipeHandledForCurrentGesture = true
+                    self.handleDesktopBoundarySwipe(
+                        forward: forward,
+                        startSnapshot: startSnapshot
+                    )
+                }
+                if ended {
+                    self.dockSwipeStartSnapshot = nil
+                    self.dockSwipeHandledForCurrentGesture = false
+                    self.desktopChangeTooltip.desktopDockSwipeChanged(active: false)
+                }
+            case .ended:
+                self.dockSwipeStartSnapshot = nil
+                self.dockSwipeHandledForCurrentGesture = false
+                self.desktopChangeTooltip.desktopDockSwipeChanged(active: false)
+            }
+            return false
+        }
+    }
+
+    private func stopDesktopBoundarySwipeObserver() {
+        dockSwipeEventTap?.invalidate()
+        dockSwipeEventTap = nil
+        desktopSwipeStartSnapshot = nil
+        desktopBoundarySwipeHandledForCurrentGesture = false
+        dockSwipeStartSnapshot = nil
+        dockSwipeHandledForCurrentGesture = false
+        desktopChangeTooltip.desktopDockSwipeChanged(active: false)
+    }
+
+    private func captureLiveSwipeStartSnapshot(prefetchBoundaryCurrent: Bool) -> DesktopSelectionSnapshot? {
+        guard let dockWatcher else { return nil }
+        let displayID = liveDisplayIDUnderPointer()
+        dockWatcher.invalidateDesktopSelectionCache()
+        guard let snapshot = dockWatcher.desktopSelection(on: displayID) else { return nil }
+        if prefetchBoundaryCurrent,
+           UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey),
+           DesktopChangeTooltip.showsAppIcons {
+            var spaceIDs = [true, false].compactMap {
+                DesktopSwipePreview.adjacentSpace(in: snapshot.orderedSpaceIDs, from: snapshot.currentID, forward: $0)
+            }
+            if DesktopSwipePreview.isAtAnyBoundary(in: snapshot.orderedSpaceIDs, current: snapshot.currentID) {
+                spaceIDs.append(snapshot.currentID)
+            }
+            desktopChangeTooltip.prefetchAppIcons(for: spaceIDs)
+        }
+        return snapshot
+    }
+
+    private func handleDesktopBoundarySwipe(forward: Bool, startSnapshot: DesktopSelectionSnapshot?) {
+        guard UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey),
+              desktopChangePillCanPresent(),
+              let dockWatcher else { return }
+        let displayID = startSnapshot?.displayID ?? liveDisplayIDUnderPointer()
+        dockWatcher.invalidateDesktopSelectionCache()
+        guard let liveSnapshot = dockWatcher.desktopSelection(on: displayID) else { return }
+        if let startSnapshot, startSnapshot.displayID == liveSnapshot.displayID {
+            guard DesktopSwipePreview.isBoundarySwipe(
+                in: startSnapshot.orderedSpaceIDs,
+                from: startSnapshot.currentID,
+                forward: forward
+            ) else { return }
+            guard liveSnapshot.currentID == startSnapshot.currentID else { return }
+        }
+        guard DesktopSwipePreview.isBoundarySwipe(
+            in: liveSnapshot.orderedSpaceIDs,
+            from: liveSnapshot.currentID,
+            forward: forward
+        ) else { return }
+        desktopBoundarySwipeHandledForCurrentGesture = true
+        dockSwipeHandledForCurrentGesture = true
+        presentBoundaryDesktopPill(for: liveSnapshot, forward: forward)
+    }
+
+    private func desktopChangeDestinationForSnapshot(_ snapshot: DesktopSelectionSnapshot) -> DesktopChangeDestination? {
+        let displayName: String
+        if let section = desktopDisplaySections.first(where: { $0.snapshot.displayID == snapshot.displayID }) {
+            displayName = section.name
+        } else if NSScreen.screens.count > 1, !NSScreen.screensHaveSeparateSpaces {
+            displayName = "All Displays"
+        } else if let screen = NSScreen.screen(withDisplayID: snapshot.displayID) {
+            let prefix = snapshot.displayID == CGMainDisplayID() ? "Main" : "Display"
+            let rawName = screen.localizedName
+            let screenName = CGDisplayIsBuiltin(snapshot.displayID) != 0 && rawName.contains("Built-in")
+                ? "Built-in Display"
+                : rawName.replacingOccurrences(of: "Built-in Retina Display", with: "Built-in Display")
+            displayName = "\(prefix): \(screenName)"
+        } else {
+            displayName = "Main: Display"
+        }
+        return Self.desktopChangeDestination(snapshot, spaceID: snapshot.currentID, displayName: displayName)
+    }
+
+    private func presentBoundaryDesktopPill(for snapshot: DesktopSelectionSnapshot, forward: Bool) {
+        guard UserDefaults.standard.bool(forKey: DesktopChangeTooltip.preferenceKey),
+              desktopChangePillCanPresent(),
+              let destination = desktopChangeDestinationForSnapshot(snapshot) else { return }
+        desktopChangeTooltip.showCurrent(
+            destination,
+            direction: forward ? .forward : .backward,
+            isBoundaryBounce: true
+        ) { [weak self] in
+            self?.desktopChangePillCanPresent() ?? false
+        }
+    }
+
     #if DEBUG
     /// Debug builds only: replays a trackpad swipe's sequence on request, to
     /// watch the pill without a trackpad. Fingers touch down, and a moment
@@ -9920,8 +10517,9 @@ final class OnboardingPrimaryButton: NSButton {
         guard isDesktopManagerEnabled, !desktopCreationInProgress, !desktopSwitcher.isSwitching,
               canReorderDesktop,
               let before = desktopDisplaySections.first(where: { $0.snapshot.managerSpaceIDs.contains(source) })?.snapshot,
-              let destination = desktopDisplaySections.first(where: { $0.snapshot.managerSpaceIDs.contains(target) })?.snapshot,
-              dockWatcher?.desktopSelection(on: before.displayID)?.orderedSpaceIDs == before.orderedSpaceIDs else { return }
+              let destination = desktopDisplaySections.first(where: { $0.snapshot.managerSpaceIDs.contains(target) })?.snapshot else { return }
+        dockWatcher?.invalidateDesktopSelectionCache()
+        guard dockWatcher?.desktopSelection(on: before.displayID)?.orderedSpaceIDs == before.orderedSpaceIDs else { return }
         let crossesDisplays = before.displayID != destination.displayID
         let movesLastRegularDesktop = before.desktopIDs.contains(source) && before.desktopIDs.count <= 1
         guard !crossesDisplays || !movesLastRegularDesktop,
@@ -9973,6 +10571,7 @@ final class OnboardingPrimaryButton: NSButton {
             var confirmed = false
             if sent {
                 for _ in 0..<20 {
+                    self.dockWatcher?.invalidateDesktopSelectionCache()
                     if self.dockWatcher?.desktopSelection(on: before.displayID)?.orderedSpaceIDs == expected,
                        !crossesDisplays || self.dockWatcher?.desktopSelection(on: destination.displayID)?.orderedSpaceIDs == expectedDestination {
                         confirmed = true
@@ -10050,7 +10649,13 @@ final class OnboardingPrimaryButton: NSButton {
             let currentPointer = CGEvent(source: nil)?.location
             let bounds = CGDisplayBounds(initial.displayID)
             if currentPointer == nil || !bounds.contains(currentPointer!) {
-                CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+                let targetPoint = CGPoint(x: bounds.midX, y: bounds.midY)
+                if CGWarpMouseCursorPosition(targetPoint) == .success, let currentPointer {
+                    DockStuckHoverController.shared.clearDockHoverAfterWarpIfNeeded(
+                        from: currentPointer,
+                        to: targetPoint
+                    )
+                }
             }
         }
         // Prevent menuDidClose from reactivating the previous application on the old desktop,
@@ -10065,6 +10670,7 @@ final class OnboardingPrimaryButton: NSButton {
             canUseDirectDesktopShortcut: desktopDisplaySections.count == 1,
             snapshot: { [weak self] in
             guard let self, !self.isQuitting else { return nil }
+            self.dockWatcher?.invalidateDesktopSelectionCache()
             return self.dockWatcher?.desktopSelection(on: initial.displayID)
         }, teleport: { target, current in
             await Task.detached(priority: .userInitiated) {
@@ -10092,7 +10698,13 @@ final class OnboardingPrimaryButton: NSButton {
                     let currentPointer = CGEvent(source: nil)?.location
                     let bounds = CGDisplayBounds(initial.displayID)
                     if currentPointer == nil || !bounds.contains(currentPointer!) {
-                        CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+                        let targetPoint = CGPoint(x: bounds.midX, y: bounds.midY)
+                        if CGWarpMouseCursorPosition(targetPoint) == .success, let currentPointer {
+                            DockStuckHoverController.shared.clearDockHoverAfterWarpIfNeeded(
+                                from: currentPointer,
+                                to: targetPoint
+                            )
+                        }
                     }
                 }
                 // An empty desktop keeps the current app in front, as a
@@ -10108,6 +10720,7 @@ final class OnboardingPrimaryButton: NSButton {
             }
             self.dockWatcher?.refreshStatus()
             self.refreshDesktopTiles()
+            WindowSnapshotHub.shared.noteActivity(burstDuration: 1.0, immediate: true)
             if outcome == .arrived, shouldRestoreMenu {
                 self.pendingRestoredKeyboardSpaceID = identifier
                 self.restoreMenuAfterDesktopRemoval(true, initialDelay: (bridgedAvailable || instantSwipeAvailable) ? 0.06 : 0.15)
@@ -10119,6 +10732,108 @@ final class OnboardingPrimaryButton: NSButton {
                 alert.runModal()
             }
         })
+    }
+
+    private func liveDisplayIDUnderPointer() -> CGDirectDisplayID {
+        if let point = CGEvent(source: nil)?.location,
+           let screen = NSScreen.screens.first(where: { screen in
+               guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                   return false
+               }
+               return CGDisplayBounds(CGDirectDisplayID(id.uint32Value)).contains(point)
+           }),
+           let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return CGDirectDisplayID(id.uint32Value)
+        }
+        return pointerDisplayID() ?? CGMainDisplayID()
+    }
+
+    private func switchAdjacentDesktopFromRightOptionArrow(_ direction: RightOptionArrowSpaceSwitchDecision.Direction) {
+        guard !isQuitting,
+              dockAwayEnabled,
+              automaticSuspensionReasons.isEmpty,
+              KeyboardNavigationPreferences.isEnabled,
+              KeyboardNavigationPreferences.isRightHandEnabled,
+              KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled,
+              let dockWatcher else { return }
+
+        let displayID = liveDisplayIDUnderPointer()
+        dockWatcher.invalidateDesktopSelectionCache()
+        guard let snapshot = dockWatcher.desktopSelection(on: displayID),
+              let currentIndex = snapshot.orderedSpaceIDs.firstIndex(of: snapshot.currentID) else { return }
+
+        let targetIndex = currentIndex + (direction.moveRight ? 1 : -1)
+        guard snapshot.orderedSpaceIDs.indices.contains(targetIndex) else {
+            presentBoundaryDesktopPill(for: snapshot, forward: direction.moveRight)
+            return
+        }
+
+        let targetSpaceID = snapshot.orderedSpaceIDs[targetIndex]
+        let currentSpaceID = snapshot.currentID
+        let bridgedAvailable = DockAwayBridgedSpaceOperationsAvailable()
+        let instantSwipeAvailable = !bridgedAvailable && DockAwayInstantSwipeGestureAvailable()
+        let moveRight = direction.moveRight
+
+        focusOnHoverController.beginSpaceTransition()
+        if bridgedAvailable {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let jumped = DockAwayJumpToDesktop(targetSpaceID, currentSpaceID)
+                if jumped {
+                    _ = DockAwayActivateSpaceWindow(targetSpaceID)
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isQuitting else { return }
+                    self.dockWatcher?.invalidateDesktopSelectionCache()
+                    self.dockWatcher?.refreshStatus()
+                }
+            }
+        } else if instantSwipeAvailable {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                _ = DockAwayPostInstantSpaceSwipe(moveRight, DesktopSwitcher.eventTag)
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isQuitting else { return }
+                    self.dockWatcher?.invalidateDesktopSelectionCache()
+                    self.dockWatcher?.refreshStatus()
+                }
+            }
+        } else if MissionControlSpaceAutomation.isAvailable {
+            dockWatcher.suppressMissionControlAssistants = true
+            Task { @MainActor [weak self] in
+                let switched = await Task.detached(priority: .userInitiated) {
+                    MissionControlSpaceAutomation.switchToSpace(targetSpaceID, on: displayID)
+                }.value
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard let self else { return }
+                self.dockWatcher?.suppressMissionControlAssistants = false
+                if switched, !self.isQuitting {
+                    self.dockWatcher?.invalidateDesktopSelectionCache()
+                    self.dockWatcher?.refreshStatus()
+                }
+            }
+        }
+    }
+
+    private func deleteCurrentDesktopFromRightOptionSlash() {
+        guard !isQuitting,
+              dockAwayEnabled,
+              automaticSuspensionReasons.isEmpty,
+              KeyboardNavigationPreferences.isEnabled,
+              KeyboardNavigationPreferences.isRightHandEnabled,
+              KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled,
+              !desktopCreationInProgress,
+              !desktopSwitcher.isSwitching,
+              let dockWatcher else { return }
+
+        let displayID = liveDisplayIDUnderPointer()
+        dockWatcher.invalidateDesktopSelectionCache()
+        guard let snapshot = dockWatcher.desktopSelection(on: displayID) else { return }
+        _ = closeDesktop(
+            snapshot.currentID,
+            restoreMenu: false,
+            allowWhenDesktopManagerDisabled: true,
+            allowHeldOption: true
+        )
     }
 
     private func restoreMenuAfterDesktopRemoval(_ requested: Bool, initialDelay: TimeInterval = 0.04) {
@@ -10163,11 +10878,18 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     @discardableResult
-    private func closeDesktop(_ identifier: UInt64, restoreMenu: Bool = false, didSwitchAway: Bool = false) -> Bool {
-        guard isDesktopManagerEnabled, !desktopCreationInProgress, !desktopSwitcher.isSwitching else {
+    private func closeDesktop(
+        _ identifier: UInt64,
+        restoreMenu: Bool = false,
+        didSwitchAway: Bool = false,
+        allowWhenDesktopManagerDisabled: Bool = false,
+        allowHeldOption: Bool = false
+    ) -> Bool {
+        guard (isDesktopManagerEnabled || allowWhenDesktopManagerDisabled), !desktopCreationInProgress, !desktopSwitcher.isSwitching else {
             restoreMenuAfterDesktopRemoval(restoreMenu)
             return false
         }
+        dockWatcher?.invalidateDesktopSelectionCache()
         let display = desktopDisplaySections.first(where: {
             $0.snapshot.desktopIDs.contains(identifier) || $0.snapshot.fullscreenSpaceIDs.contains(identifier)
         })?.snapshot.displayID ?? NSScreen.screens.compactMap(\.displayID).first(where: { screenID in
@@ -10228,6 +10950,7 @@ final class OnboardingPrimaryButton: NSButton {
                 var confirmed = false
                 if sent {
                     for _ in 0..<20 {
+                        self.dockWatcher?.invalidateDesktopSelectionCache()
                         if let current = self.dockWatcher?.desktopSelection(on: display),
                            !current.orderedSpaceIDs.contains(identifier) {
                             confirmed = true
@@ -10284,8 +11007,9 @@ final class OnboardingPrimaryButton: NSButton {
             focusOnHoverController.beginSpaceTransition()
             statusItem.menu?.cancelTracking()
             desktopSwitcher.switchTo(neighbor, initial: before,
-                forceDirectJump: true, snapshot: { [weak self] in
-                self?.dockWatcher?.desktopSelection(on: display)
+                forceDirectJump: true, allowHeldOption: allowHeldOption, snapshot: { [weak self] in
+                self?.dockWatcher?.invalidateDesktopSelectionCache()
+                return self?.dockWatcher?.desktopSelection(on: display)
             }, teleport: { target, current in
                 await Task.detached(priority: .userInitiated) {
                     DockAwayJumpToDesktop(target, current)
@@ -10296,7 +11020,13 @@ final class OnboardingPrimaryButton: NSButton {
                 switch outcome {
                 case .arrived:
                     DockAwayActivateSpaceWindow(neighbor)
-                    self.closeDesktop(identifier, restoreMenu: shouldRestoreMenu, didSwitchAway: true)
+                    self.closeDesktop(
+                        identifier,
+                        restoreMenu: shouldRestoreMenu,
+                        didSwitchAway: true,
+                        allowWhenDesktopManagerDisabled: allowWhenDesktopManagerDisabled,
+                        allowHeldOption: allowHeldOption
+                    )
                 case .failed(let message):
                     let alert = NSAlert()
                     alert.messageText = "Desktop wasn't closed"
@@ -10327,7 +11057,9 @@ final class OnboardingPrimaryButton: NSButton {
             // A web app such as Google Keep can quit the moment its window
             // closes, failing the press that closed it. Whether the desktop
             // is gone decides, not what the press reported.
-            guard sent || isFullscreen, let current = self?.dockWatcher?.desktopSelection(on: display) else { return false }
+            guard sent || isFullscreen else { return false }
+            self?.dockWatcher?.invalidateDesktopSelectionCache()
+            guard let current = self?.dockWatcher?.desktopSelection(on: display) else { return false }
             return !current.orderedSpaceIDs.contains(identifier)
         }) { [weak self] _, confirmed in
             guard let self, !self.isQuitting else { return }
@@ -10434,7 +11166,8 @@ final class OnboardingPrimaryButton: NSButton {
     }
 
     private func handleRepeatSelectKey() {
-        guard continuousAddTimer == nil,
+        guard keepMenuOpenOnNewDesktop,
+              continuousAddTimer == nil,
               !desktopCreationInProgress,
               !desktopSwitcher.isSwitching,
               !usesMissionControlSpaceAutomation,
@@ -10447,6 +11180,7 @@ final class OnboardingPrimaryButton: NSButton {
         continuousAddTimer?.cancel()
         continuousAddTimer = nil
         guard isDesktopManagerEnabled,
+              keepMenuOpenOnNewDesktop,
               statusMenuIsOpen,
               !desktopCreationInProgress,
               !desktopSwitcher.isSwitching,
@@ -10488,22 +11222,26 @@ final class OnboardingPrimaryButton: NSButton {
     @discardableResult
     private func addDesktop(on displayID: CGDirectDisplayID) -> Bool {
         guard isDesktopManagerEnabled, !desktopCreationInProgress, !desktopSwitcher.isSwitching,
-              canCreateDesktop,
-              let before = dockWatcher?.desktopSelection(on: displayID),
+              canCreateDesktop else { return false }
+        dockWatcher?.invalidateDesktopSelectionCache()
+        guard let before = dockWatcher?.desktopSelection(on: displayID),
               let anchor = before.desktopIDs.last else { return false }
         let useMissionControlFallback = !DockAwayDesktopCreationAvailable()
         if useMissionControlFallback {
             guard before.desktopIDs.count < MissionControlSpaceAutomation.maxRegularDesktopsPerDisplay else { return false }
-            let shouldRestoreMenu = statusMenuIsOpen
+            let shouldRestoreMenu = statusMenuIsOpen && keepMenuOpenOnNewDesktop
+            let switchToCreated = !keepMenuOpenOnNewDesktop
             settingsMenuPreviousApplication = nil
             statusItem.menu?.cancelTracking()
             dockWatcher?.suppressMissionControlAssistants = true
+            suspendingBlackoutForNewDesktop = true
+            menuBarBlackoutController.refreshSuspensionState()
             desktopCreationInProgress = true
             refreshDesktopTiles()
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 let created = await Task.detached(priority: .userInitiated) {
-                    MissionControlSpaceAutomation.createDesktop(on: displayID)
+                    MissionControlSpaceAutomation.createDesktop(on: displayID, switchToCreated: switchToCreated)
                 }.value
                 guard let self, !self.isQuitting else { return }
                 try? await Task.sleep(nanoseconds: 120_000_000)
@@ -10511,6 +11249,7 @@ final class OnboardingPrimaryButton: NSButton {
                 var confirmed = false
                 if created != 0 && !before.orderedSpaceIDs.contains(created) {
                     for _ in 0..<20 {
+                        self.dockWatcher?.invalidateDesktopSelectionCache()
                         if self.dockWatcher?.desktopSelection(on: displayID)?.desktopIDs.contains(created) == true {
                             confirmed = true
                             break
@@ -10522,6 +11261,8 @@ final class OnboardingPrimaryButton: NSButton {
                 self.dockWatcher?.refreshStatus()
                 self.updateDockAwayMenuState()
                 if !confirmed {
+                    self.suspendingBlackoutForNewDesktop = false
+                    self.menuBarBlackoutController.refreshSuspensionState()
                     self.statusItem.menu?.cancelTracking()
                     let alert = NSAlert()
                     alert.messageText = "Desktop creation wasn't confirmed"
@@ -10532,7 +11273,28 @@ final class OnboardingPrimaryButton: NSButton {
                     }
                     alert.addButton(withTitle: "OK")
                     alert.runModal()
+                } else if switchToCreated {
+                    self.dockWatcher?.invalidateDesktopSelectionCache()
+                    let alreadyOnCreated = self.dockWatcher?.desktopSelection(on: displayID)?.currentID == created
+                    self.menuBarBlackoutController.noteEmptyDesktopCreated(
+                        created,
+                        on: displayID,
+                        switchingToCreated: true
+                    )
+                    self.suspendingBlackoutForNewDesktop = false
+                    if !alreadyOnCreated {
+                        self.selectDesktop(created)
+                    } else {
+                        self.menuBarBlackoutController.refreshSuspensionState()
+                    }
                 } else {
+                    self.menuBarBlackoutController.noteEmptyDesktopCreated(
+                        created,
+                        on: displayID,
+                        switchingToCreated: false
+                    )
+                    self.suspendingBlackoutForNewDesktop = false
+                    self.menuBarBlackoutController.refreshSuspensionState()
                     if shouldRestoreMenu {
                         self.pendingRestoredKeyboardSpaceID = created
                     }
@@ -10541,13 +11303,18 @@ final class OnboardingPrimaryButton: NSButton {
             }
             return true
         }
+        let keepOpen = keepMenuOpenOnNewDesktop
+        if !keepOpen && statusMenuIsOpen {
+            statusItem.menu?.cancelTracking()
+        }
         desktopCreationInProgress = true
         refreshDesktopTiles()
         DesktopMenuOperation.run(work: {
             DockAwayCreateDesktopOnDisplay(displayID, anchor)
         }, attempts: 20, confirmed: { [weak self] created in
-            created != 0 && !before.orderedSpaceIDs.contains(created)
-                && self?.dockWatcher?.desktopSelection(on: displayID)?.desktopIDs.contains(created) == true
+            guard created != 0 && !before.orderedSpaceIDs.contains(created) else { return false }
+            self?.dockWatcher?.invalidateDesktopSelectionCache()
+            return self?.dockWatcher?.desktopSelection(on: displayID)?.desktopIDs.contains(created) == true
         }) { [weak self] created, confirmed in
             guard let self, !self.isQuitting else { return }
             self.desktopCreationInProgress = false
@@ -10564,7 +11331,16 @@ final class OnboardingPrimaryButton: NSButton {
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
             } else {
-                self.scheduleContinuousAddIfNeeded()
+                self.menuBarBlackoutController.noteEmptyDesktopCreated(
+                    created,
+                    on: displayID,
+                    switchingToCreated: !self.keepMenuOpenOnNewDesktop
+                )
+                if self.keepMenuOpenOnNewDesktop {
+                    self.scheduleContinuousAddIfNeeded()
+                } else {
+                    self.selectDesktop(created)
+                }
             }
         }
         return true
@@ -10717,7 +11493,10 @@ final class OnboardingPrimaryButton: NSButton {
             UserDefaults.standard.removeObject(forKey: Self.automaticPermissionRelaunchAttemptedKey)
         }
         if permissionSetupInProgress {
-            permissionSetupWindow?.makeKeyAndOrderFront(nil)
+            if userInitiated {
+                NSApp.activate(ignoringOtherApps: true)
+                permissionSetupWindow?.makeKeyAndOrderFront(nil)
+            }
             permissionMonitor.refresh(force: true)
             return
         }
@@ -10761,20 +11540,7 @@ final class OnboardingPrimaryButton: NSButton {
             self?.refreshSeparateSpacesOnboardingRow()
         }
 
-        let refreshTimer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            // This timer is registered exclusively on the main run loop.
-            MainActor.assumeIsolated {
-                guard let self, !self.isQuitting else { return }
-                // KVO handles external edits immediately. Retain this slower
-                // fallback for unavailable or managed preference changes.
-                self.refreshSeparateSpacesOnboardingRow(force: false)
-                guard !self.permissionContinuePending,
-                      self.automaticSuspensionReasons.isEmpty else { return }
-                self.permissionMonitor.refresh()
-            }
-        }
-        permissionSetupTimer = refreshTimer
-        RunLoop.main.add(refreshTimer, forMode: .common)
+        startPermissionSetupTimerIfNeeded()
 
         // Keep this window modeless. System Settings needs to be able to quit
         // and reopen DockAway after Input Monitoring changes, and a nested
@@ -10831,10 +11597,10 @@ final class OnboardingPrimaryButton: NSButton {
         panel.hasShadow = !usesSolidBackground
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
-        panel.isFloatingPanel = true
+        panel.isFloatingPanel = false
         panel.hidesOnDeactivate = false
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.level = .normal
+        panel.collectionBehavior = [.moveToActiveSpace]
         // Both pages share one width; content must never widen the window.
         panel.contentMinSize = NSSize(width: OnboardingPageLayout.windowWidth, height: 1)
         panel.contentMaxSize = NSSize(width: OnboardingPageLayout.windowWidth, height: .greatestFiniteMagnitude)
@@ -11677,6 +12443,7 @@ final class OnboardingPrimaryButton: NSButton {
         permissionSetupInProgress = false
         permissionContinuePending = false
         permissionContinueGeneration += 1
+        updatePermissionHealthTimerState()
         if !preservingPermissionState {
             permissionMonitor.stop()
             runtimePermissionAccess.invalidate()
@@ -12466,10 +13233,30 @@ final class OnboardingPrimaryButton: NSButton {
     private func applyPermissionSnapshot(_ snapshot: PermissionSnapshot?) {
         guard !isQuitting else { return }
         let previouslyGranted = !accessibilityPermissionMissing && !inputMonitoringPermissionMissing
+        let hadAppliedSnapshot = hasAppliedPermissionSnapshot
+        let previousSnapshot = lastAppliedPermissionSnapshot
+        let previousEffectiveAccess = lastAppliedEffectiveAccess
         // A failed or timed-out check is unknown, never a cached grant.
         accessibilityPermissionMissing = snapshot?.accessibilityGranted != true
         accessibilityPermissionPartiallyGranted = snapshot?.accessibilityPartiallyGranted == true
         inputMonitoringPermissionMissing = snapshot?.inputMonitoringGranted != true
+        let effectiveAccess = (accessibility: accessibilityAccessGranted, inputMonitoring: inputMonitoringAccessGranted)
+        lastAppliedPermissionSnapshot = snapshot
+        lastAppliedEffectiveAccess = effectiveAccess
+        hasAppliedPermissionSnapshot = true
+        defer { updatePermissionHealthTimerState() }
+        if hadAppliedSnapshot,
+           snapshot == previousSnapshot,
+           previousEffectiveAccess.map({ $0.accessibility == effectiveAccess.accessibility && $0.inputMonitoring == effectiveAccess.inputMonitoring }) == true,
+           !permissionSetupRequested,
+           !permissionContinuePending,
+           !permissionSetupInProgress,
+           !permissionRecovery.isRecovering,
+           previouslyGranted == (effectiveAccess.accessibility && effectiveAccess.inputMonitoring),
+           (!canRecoverPermissionsWithoutOnboarding || snapshot?.allGranted != true || (!permissionRestartRequired && permissionConfirmation.pendingReason == nil)),
+           !(monitoringShouldRun && dockWatcher?.isRunning != true) {
+            return
+        }
         permissionRecovery.observeAuthorization(snapshot)
         if snapshot?.allGranted == false {
             UserDefaults.standard.removeObject(forKey: Self.automaticPermissionRelaunchAttemptedKey)
@@ -12493,6 +13280,8 @@ final class OnboardingPrimaryButton: NSButton {
         refreshChromiumWebAppPlacementController()
         refreshFinderDeleteKeyController()
         refreshForceClickMiddleClickController()
+        refreshRightOptionArrowSpaceSwitchController()
+        refreshDesktopBoundarySwipeObserver()
         refreshFocusOnHoverController()
         if !accessibilityAccessGranted || !inputMonitoringAccessGranted {
             fourFingersDown = false
@@ -12607,36 +13396,104 @@ final class OnboardingPrimaryButton: NSButton {
         }
     }
 
-    private func startPermissionHealthMonitoring() {
-        permissionMonitor.onChange = { [weak self] snapshot in
-            self?.applyPermissionSnapshot(snapshot)
+    private var shouldRunPermissionHealthTimer: Bool {
+        guard !isQuitting,
+              !permissionRelaunchScheduled,
+              !permissionContinuePending,
+              automaticSuspensionReasons.isEmpty else { return false }
+        if permissionSetupInProgress { return true }
+        guard dockAwayEnabled else { return false }
+        if permissionRecoveryRequired
+            || !accessibilityAccessGranted
+            || !inputMonitoringAccessGranted
+            || permissionMonitor.snapshot == nil {
+            return true
         }
-        permissionHealthTimer?.invalidate()
+        let frontmost = FrontmostAppTracker.shared.frontmostBundleIdentifier
+        return frontmost == "com.apple.systempreferences"
+            || frontmost == "com.apple.SystemSettings"
+    }
+
+    private func startPermissionSetupTimerIfNeeded() {
+        guard permissionSetupInProgress,
+              permissionSetupTimer == nil,
+              !isQuitting,
+              automaticSuspensionReasons.isEmpty else { return }
+        let refreshTimer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            // This timer is registered exclusively on the main run loop.
+            MainActor.assumeIsolated {
+                guard let self, !self.isQuitting else { return }
+                // KVO handles external edits immediately. Retain this slower
+                // fallback for unavailable or managed preference changes.
+                self.refreshSeparateSpacesOnboardingRow(force: false)
+                guard !self.permissionContinuePending,
+                      self.automaticSuspensionReasons.isEmpty else { return }
+                self.permissionMonitor.refresh()
+            }
+        }
+        refreshTimer.tolerance = 0.08
+        permissionSetupTimer = refreshTimer
+        RunLoop.main.add(refreshTimer, forMode: .common)
+    }
+
+    private func updatePermissionHealthTimerState() {
+        guard shouldRunPermissionHealthTimer else {
+            permissionHealthTimer?.invalidate()
+            permissionHealthTimer = nil
+            return
+        }
+        guard permissionHealthTimer == nil else { return }
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard !ScrollActivity.isScrolling,
-                      let self, !self.isQuitting, !self.permissionRelaunchScheduled,
-                      !self.permissionContinuePending,
-                      self.automaticSuspensionReasons.isEmpty else { return }
+                guard let self else { return }
+                guard self.shouldRunPermissionHealthTimer else {
+                    self.permissionHealthTimer?.invalidate()
+                    self.permissionHealthTimer = nil
+                    return
+                }
+                guard !ScrollActivity.isScrolling else { return }
 
-                let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                let frontmost = FrontmostAppTracker.shared.frontmostBundleIdentifier
                 let settingsIsFrontmost = frontmost == "com.apple.systempreferences"
                     || frontmost == "com.apple.SystemSettings"
                 let onPermissionsPage = self.permissionSetupInProgress
                     && self.onboardingCurrentStep == 1
-                // Remain responsive in onboarding and Settings, even if Settings
-                // was opened independently. Each check launches a short-lived
-                // process, so background checks are spaced out; opening the
-                // menu or switching apps still checks right away.
                 self.permissionMonitor.refresh(
-                    minimumInterval: onPermissionsPage || settingsIsFrontmost ? 0.4 : 15
+                    minimumInterval: onPermissionsPage || settingsIsFrontmost ? 0.4 : 2.0
                 )
             }
         }
         // Allow system timer coalescing without changing the polling interval.
-        timer.tolerance = 0.05
+        timer.tolerance = 0.1
         permissionHealthTimer = timer
         RunLoop.main.add(timer, forMode: .default)
+    }
+
+    private func startPermissionHealthMonitoring() {
+        permissionMonitor.onChange = { [weak self] snapshot in
+            self?.applyPermissionSnapshot(snapshot)
+        }
+        lastFrontmostBundleIdentifier = FrontmostAppTracker.shared.frontmostBundleIdentifier
+        if frontmostAppObserverToken == nil {
+            frontmostAppObserverToken = FrontmostAppTracker.shared.addObserver { [weak self] app in
+                guard let self else { return }
+                let bundleID = app?.bundleIdentifier
+                let previous = self.lastFrontmostBundleIdentifier
+                self.lastFrontmostBundleIdentifier = bundleID
+                let wasSettings = previous == "com.apple.systempreferences"
+                    || previous == "com.apple.SystemSettings"
+                let isSettings = bundleID == "com.apple.systempreferences"
+                    || bundleID == "com.apple.SystemSettings"
+                self.updatePermissionHealthTimerState()
+                if wasSettings && !isSettings
+                    && !self.isQuitting
+                    && !self.permissionContinuePending
+                    && self.automaticSuspensionReasons.isEmpty {
+                    self.permissionMonitor.refresh()
+                }
+            }
+        }
+        updatePermissionHealthTimerState()
     }
 
     func accessibilityPermissionWasRevoked() {
@@ -12647,12 +13504,16 @@ final class OnboardingPrimaryButton: NSButton {
         permissionRecovery.cancel()
         fourFingersDown = false
         fourFingerStartedInMissionControl = false
+        pendingSwipeEndRefreshWorkItem?.cancel()
+        pendingSwipeEndRefreshWorkItem = nil
         dockWatcher?.stop()
         multitouch.stop()
+        stopDesktopBoundarySwipeObserver()
         if !permissionContinuePending {
             permissionMonitor.refresh(force: true)
             renderPermissionSetupState()
         }
+        updatePermissionHealthTimerState()
         updateDockAwayMenuState()
     }
 
@@ -12775,6 +13636,7 @@ final class OnboardingPrimaryButton: NSButton {
         sapoSetupGuidePopover.close()
         dockWatcher?.stop()
         multitouch.stop()
+        stopDesktopBoundarySwipeObserver()
         permissionMonitor.stop()
         runtimePermissionAccess.invalidate()
         permissionSetupTimer?.invalidate()
@@ -12822,6 +13684,7 @@ final class OnboardingPrimaryButton: NSButton {
         greenButtonFillController.stop()
         finderDeleteKeyController.stop()
         forceClickMiddleClickController.stop()
+        stopDesktopBoundarySwipeObserver()
         quickLookCopyOrientationManager.stop()
         focusOnHoverController.stop()
         dockIconClickMinimizeController.stop()
@@ -12836,6 +13699,13 @@ final class OnboardingPrimaryButton: NSButton {
         permissionHealthTimer = nil
         permissionSetupTimer?.invalidate()
         permissionSetupTimer = nil
+        pauseMutedSoundReturnTimer()
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        if let token = frontmostAppObserverToken {
+            FrontmostAppTracker.shared.removeObserver(token)
+            frontmostAppObserverToken = nil
+        }
         separateSpacesPreferenceController.stopObserving()
         permissionContinuePending = false
         permissionMonitor.stop()
@@ -13009,6 +13879,7 @@ extension AppDelegate: NSMenuDelegate {
             }
         }
         if menu === dockSettingsMenu {
+            populateDockSettingsMenuIfNeeded(menu)
             arrangeDockIconClickRows()
         }
         if menu === blacklistMenu {
@@ -13018,15 +13889,33 @@ extension AppDelegate: NSMenuDelegate {
         } else if menu === dockSettingsMenu {
             refreshDockSettingsMenu()
         } else if menu === desktopIndicatorAppearanceMenu {
+            populateDesktopIndicatorAppearanceMenuIfNeeded(menu)
             refreshDesktopIndicatorAppearanceMenu()
         } else if menu === dockAwaySettingsMenu {
+            populateDockAwaySettingsMenuIfNeeded(menu)
             refreshDockAwaySettingsMenu()
+        } else if menu === updateFrequencyMenu {
+            populateUpdateFrequencyMenuIfNeeded(menu)
+            _ = ensureUpdaterController()
+            refreshUpdateFrequencyMenu()
         } else if menu === desktopChangeTooltipMenu {
+            populateDesktopChangeTooltipMenuIfNeeded(menu)
             refreshDesktopChangeTooltipMenu()
         } else if menu === displayOrderMenu {
+            populateDisplayOrderMenuIfNeeded(menu)
             refreshDisplayOrderMenu()
         } else if menu === keyboardNavigationMenu {
+            populateKeyboardNavigationMenuIfNeeded(menu)
             refreshKeyboardNavigationMenu()
+        } else if menu === missionControlMenu {
+            populateMissionControlMenuIfNeeded(menu)
+        } else if menu === focusOnHoverMenu {
+            populateFocusOnHoverMenuIfNeeded(menu)
+            refreshFocusOnHoverMenu()
+        } else if menu === extrasMenu {
+            populateExtrasMenuIfNeeded(menu)
+        } else if menu === advancedMenu {
+            populateAdvancedMenuIfNeeded(menu)
         } else if menu === statusItem.menu {
             pendingDesktopMenuRestoreGeneration = nil
 #if DEBUG
@@ -13166,6 +14055,7 @@ extension AppDelegate: NSMenuDelegate {
             }
             desktopIconRefreshTask?.cancel()
             desktopIconRefreshTask = nil
+            pruneLazySubmenus()
         }
     }
 }

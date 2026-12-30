@@ -107,8 +107,12 @@ final class CursorTeleportManager {
     private var isRunning = false
     private var observer: NSObjectProtocol?
     private var terminationObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
+    private var cachedDisplayCount = 1
+    private var isMultiDisplayActive: Bool { cachedDisplayCount > 1 }
+    var hasActiveMouseMonitors: Bool { globalMouseMonitor != nil || localMouseMonitor != nil }
     private var activationTimer: Timer?
     private var lastTeleportUptime: TimeInterval = 0
     private var lastTeleportedPID: pid_t = 0
@@ -144,23 +148,64 @@ final class CursorTeleportManager {
             self?.suppressNextApplicationActivationTeleport(duration: 1.2)
         }
 
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
-            guard CursorTeleportPreference.isAppActivationTeleportEnabled,
-                  Self.activeDisplays().count > 1 else { return }
-            let point = Self.currentCursorQuartzPoint()
-            if Self.isCloseOrMinimizeButtonClick(at: point, event: event.cgEvent) {
-                self?.suppressNextApplicationActivationTeleport(duration: 1.2)
+        cachedDisplayCount = Self.activeDisplays().count
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.cachedDisplayCount = Self.activeDisplays().count
+            if !self.isMultiDisplayActive {
+                self.windowDisplayMap.removeAll()
             }
+            self.refreshConfiguration()
         }
 
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
-            guard CursorTeleportPreference.isAppActivationTeleportEnabled,
-                  Self.activeDisplays().count > 1 else { return event }
-            let point = Self.currentCursorQuartzPoint()
-            if Self.isCloseOrMinimizeButtonClick(at: point, event: event.cgEvent) {
-                self?.suppressNextApplicationActivationTeleport(duration: 1.2)
+        refreshConfiguration()
+    }
+
+    func refreshConfiguration() {
+        let wantsMouseMonitors = isRunning
+            && isMultiDisplayActive
+            && CursorTeleportPreference.isAppActivationTeleportEnabled
+        if wantsMouseMonitors {
+            if globalMouseMonitor == nil {
+                globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                    guard let self,
+                          CursorTeleportPreference.isAppActivationTeleportEnabled,
+                          self.isMultiDisplayActive else { return }
+                    let point = Self.currentCursorQuartzPoint()
+                    if Self.isCloseOrMinimizeButtonClick(at: point, event: event.cgEvent) {
+                        self.suppressNextApplicationActivationTeleport(duration: 1.2)
+                    }
+                }
             }
-            return event
+            if localMouseMonitor == nil {
+                localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                    guard let self,
+                          CursorTeleportPreference.isAppActivationTeleportEnabled,
+                          self.isMultiDisplayActive else { return event }
+                    let point = Self.currentCursorQuartzPoint()
+                    if Self.isCloseOrMinimizeButtonClick(at: point, event: event.cgEvent) {
+                        self.suppressNextApplicationActivationTeleport(duration: 1.2)
+                    }
+                    return event
+                }
+            }
+        } else {
+            removeMouseMonitors()
+        }
+    }
+
+    private func removeMouseMonitors() {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
         }
     }
 
@@ -179,14 +224,11 @@ final class CursorTeleportManager {
             NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver)
             self.terminationObserver = nil
         }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
         }
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-            self.localMouseMonitor = nil
-        }
+        removeMouseMonitors()
     }
 
     private func handleApplicationActivated(_ app: NSRunningApplication) {
@@ -202,7 +244,7 @@ final class CursorTeleportManager {
               app.bundleIdentifier != "com.apple.finder",
               app.activationPolicy == .regular,
               isMissionControlActive?() != true,
-              Self.activeDisplays().count > 1,
+              isMultiDisplayActive,
               let origin = CGEvent(source: nil)?.location else { return }
 
         let activeDisplays = Self.activeDisplays()
@@ -259,7 +301,10 @@ final class CursorTeleportManager {
     }
 
     func handleAccessibilityEvent(processIdentifier: pid_t, windowElement: AXUIElement, notification: String) {
-        guard isRunning else { return }
+        guard isRunning,
+              isMultiDisplayActive,
+              CursorTeleportPreference.isAppActivationTeleportEnabled
+                || CursorTeleportPreference.isWindowMoveTeleportEnabled else { return }
 
         if notification == kAXUIElementDestroyedNotification {
             windowDisplayMap.removeValue(forKey: CFHash(windowElement))
@@ -564,8 +609,16 @@ final class CursorTeleportManager {
 
     @discardableResult
     static func warpCursor(to targetPoint: CGPoint) -> Bool {
+        let preWarpPointer = CGEvent(source: nil)?.location
         let err = CGWarpMouseCursorPosition(targetPoint)
-        return err == .success
+        guard err == .success else { return false }
+        if let preWarpPointer {
+            DockStuckHoverController.shared.clearDockHoverAfterWarpIfNeeded(
+                from: preWarpPointer,
+                to: targetPoint
+            )
+        }
+        return true
     }
 
     static func currentCursorQuartzPoint() -> CGPoint {
@@ -582,5 +635,439 @@ final class CursorTeleportManager {
             receivingWindowID: TrafficLightHitTest.receivingWindowID(for: event),
             budget: AccessibilityRequestBudget(seconds: 0.04)) else { return false }
         return target.kind == .close || target.kind == .minimize
+    }
+}
+
+// MARK: - Stuck Dock Hover Policy & Targeted Unstick Controller
+
+/// Pure geometry and guard policy for detecting and clearing stale Dock.app
+/// hover state (magnification, icon tooltip, and autohide refusal when Dock's
+/// cached `lastCapturedMousePosition` remains inside `inBarRect` even though
+/// the live pointer is elsewhere). All coordinates use CoreGraphics global
+/// top-left display coordinates matching `CGEvent(source: nil)?.location` and
+/// `CGDisplayBounds(_:)`.
+enum DockStuckHoverPolicy {
+    static let defaultBandThickness: CGFloat = 180
+    static let dockWindowLayer: Int = 20
+    /// `kCGSServerMouseExited` — delivered directly to `Dock.app` via `postToPid`
+    /// after `.mouseMoved` so `DockEventQueue` drains enter before leave.
+    static let mouseExitedRawEventType: UInt32 = 9
+    static let stepDelay: TimeInterval = 0.03
+    static let postHideClearDelay: TimeInterval = 0.04
+    static let postShowClearDelay: TimeInterval = 0.05
+    static let postHideVerifyDelay: TimeInterval = 0.45
+
+    static func normalizedOrientation(_ orientation: String?) -> String {
+        switch orientation?.lowercased() {
+        case "left":
+            return "left"
+        case "right":
+            return "right"
+        default:
+            return "bottom"
+        }
+    }
+
+    static func currentDockOrientation() -> String {
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let raw = CFPreferencesCopyAppValue("orientation" as CFString, domain) as? String
+        return normalizedOrientation(raw)
+    }
+
+    static func isPointerInsideDockBand(
+        pointer: CGPoint,
+        displayBounds: CGRect,
+        orientation: String,
+        bandThickness: CGFloat = defaultBandThickness
+    ) -> Bool {
+        guard !displayBounds.isNull,
+              !displayBounds.isEmpty,
+              displayBounds.width > 0,
+              displayBounds.height > 0 else {
+            return false
+        }
+        guard pointer.x >= displayBounds.minX,
+              pointer.x <= displayBounds.maxX,
+              pointer.y >= displayBounds.minY,
+              pointer.y <= displayBounds.maxY else {
+            return false
+        }
+        let thickness = max(0, bandThickness)
+        guard thickness > 0 else { return false }
+
+        switch normalizedOrientation(orientation) {
+        case "left":
+            let bandMaxX = min(displayBounds.maxX, displayBounds.minX + thickness)
+            return pointer.x <= bandMaxX
+        case "right":
+            let bandMinX = max(displayBounds.minX, displayBounds.maxX - thickness)
+            return pointer.x >= bandMinX
+        default:
+            let bandMinY = max(displayBounds.minY, displayBounds.maxY - thickness)
+            return pointer.y >= bandMinY
+        }
+    }
+
+    /// Returns a point guaranteed inside the Dock's display bounds and well
+    /// outside `inBarRect` for all orientations (bottom, left, right) and
+    /// arbitrary multi-display offsets.
+    static func outsidePoint(
+        for displayBounds: CGRect,
+        orientation: String
+    ) -> CGPoint {
+        _ = orientation
+        return CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+    }
+
+    static func isDockWindowOnScreen(in onScreenWindows: [[String: Any]]) -> Bool {
+        onScreenWindows.contains { isDockBarWindow($0) }
+    }
+
+    static func dockDisplayBounds(in windows: [[String: Any]]) -> CGRect? {
+        for info in windows where isDockBarWindow(info) {
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else {
+                continue
+            }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect),
+                  !rect.isNull,
+                  !rect.isEmpty,
+                  rect.width > 0,
+                  rect.height > 0 else {
+                continue
+            }
+            return rect
+        }
+        return nil
+    }
+
+    static func shouldClearStaleDockHover(
+        pointer: CGPoint,
+        dockDisplayBounds: CGRect,
+        orientation: String,
+        pressedMouseButtons: Int,
+        isMissionControlActive: Bool,
+        bandThickness: CGFloat = defaultBandThickness
+    ) -> Bool {
+        guard pressedMouseButtons == 0,
+              !isMissionControlActive,
+              !dockDisplayBounds.isNull,
+              !dockDisplayBounds.isEmpty,
+              dockDisplayBounds.width > 0,
+              dockDisplayBounds.height > 0 else {
+            return false
+        }
+        return !isPointerInsideDockBand(
+            pointer: pointer,
+            displayBounds: dockDisplayBounds,
+            orientation: orientation,
+            bandThickness: bandThickness
+        )
+    }
+
+    static func shouldClearDockHoverAfterWarp(
+        from sourcePointer: CGPoint,
+        to destinationPointer: CGPoint,
+        dockDisplayBounds: CGRect,
+        orientation: String,
+        pressedMouseButtons: Int,
+        isMissionControlActive: Bool,
+        bandThickness: CGFloat = defaultBandThickness
+    ) -> Bool {
+        guard shouldClearStaleDockHover(
+            pointer: destinationPointer,
+            dockDisplayBounds: dockDisplayBounds,
+            orientation: orientation,
+            pressedMouseButtons: pressedMouseButtons,
+            isMissionControlActive: isMissionControlActive,
+            bandThickness: bandThickness
+        ) else {
+            return false
+        }
+        return isPointerInsideDockBand(
+            pointer: sourcePointer,
+            displayBounds: dockDisplayBounds,
+            orientation: orientation,
+            bandThickness: bandThickness
+        )
+    }
+
+    static func shouldRecoverStuckDockAfterHide(
+        autohideEnabled: Bool,
+        onScreenWindows: [[String: Any]],
+        pointer: CGPoint,
+        dockDisplayBounds: CGRect,
+        orientation: String,
+        pressedMouseButtons: Int,
+        isMissionControlActive: Bool,
+        bandThickness: CGFloat = defaultBandThickness
+    ) -> Bool {
+        guard autohideEnabled,
+              isDockWindowOnScreen(in: onScreenWindows) else {
+            return false
+        }
+        return shouldClearStaleDockHover(
+            pointer: pointer,
+            dockDisplayBounds: dockDisplayBounds,
+            orientation: orientation,
+            pressedMouseButtons: pressedMouseButtons,
+            isMissionControlActive: isMissionControlActive,
+            bandThickness: bandThickness
+        )
+    }
+
+    private static func isDockBarWindow(_ info: [String: Any]) -> Bool {
+        guard info[kCGWindowOwnerName as String] as? String == "Dock",
+              let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+              layer == dockWindowLayer else {
+            return false
+        }
+        // When Screen Recording permission is granted (or macOS exposes the
+        // window title), require `kCGWindowName == "Dock"`. Without Screen
+        // Recording permission, macOS redacts `kCGWindowName` to nil; Dock.app
+        // owns a single layer-20 bar window, matching DockQuitRestoration.
+        if let name = info[kCGWindowName as String] as? String {
+            return name == "Dock"
+        }
+        return true
+    }
+}
+
+/// Event-driven, zero-idle-timer coordinator that delivers the targeted 2-step
+/// `CGEvent.postToPid(dockPID)` hover-exit sequence (`.mouseMoved` at
+/// `outsidePoint`, then `kCGSServerMouseExited` ~30 ms later) directly to
+/// `Dock.app` without moving the real cursor or firing global event monitors.
+final class DockStuckHoverController {
+    struct Environment {
+        var livePointer: () -> CGPoint?
+        var pressedMouseButtons: () -> Int
+        var isMissionControlActive: () -> Bool
+        var dockOrientation: () -> String
+        var dockPID: () -> pid_t?
+        var dockDisplayBoundsForWarp: (_ sourcePointer: CGPoint, _ orientation: String) -> CGRect?
+        var postEventToDock: (_ pid: pid_t, _ location: CGPoint, _ isMouseExited: Bool) -> Bool
+        var schedule: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> (() -> Void)
+
+        static func live() -> Self {
+            Self(
+                livePointer: { CGEvent(source: nil)?.location },
+                pressedMouseButtons: { NSEvent.pressedMouseButtons },
+                isMissionControlActive: { false },
+                dockOrientation: { DockStuckHoverPolicy.currentDockOrientation() },
+                dockPID: {
+                    NSRunningApplication.runningApplications(
+                        withBundleIdentifier: "com.apple.dock"
+                    ).first(where: { !$0.isTerminated && $0.processIdentifier > 0 })?
+                        .processIdentifier
+                },
+                dockDisplayBoundsForWarp: { sourcePointer, orientation in
+                    let activeDisplays = CursorTeleportManager.activeDisplays()
+                    let matchedDisplay = CursorTeleportManager.display(
+                        containing: sourcePointer,
+                        in: activeDisplays
+                    ) ?? activeDisplays.first(where: {
+                        let bounds = CGDisplayBounds($0)
+                        return sourcePointer.x >= bounds.minX
+                            && sourcePointer.x <= bounds.maxX
+                            && sourcePointer.y >= bounds.minY
+                            && sourcePointer.y <= bounds.maxY
+                    })
+                    guard let sourceDisplayID = matchedDisplay else { return nil }
+                    let sourceBounds = CGDisplayBounds(sourceDisplayID)
+                    if activeDisplays.count <= 1 {
+                        return sourceBounds
+                    }
+                    guard DockStuckHoverPolicy.isPointerInsideDockBand(
+                        pointer: sourcePointer,
+                        displayBounds: sourceBounds,
+                        orientation: orientation
+                    ) else {
+                        return nil
+                    }
+                    if let allWindows = CGWindowListCopyWindowInfo(
+                        .optionAll,
+                        kCGNullWindowID
+                    ) as? [[String: Any]],
+                       let dockBounds = DockStuckHoverPolicy.dockDisplayBounds(in: allWindows) {
+                        return dockBounds
+                    }
+                    return sourceBounds
+                },
+                postEventToDock: { pid, location, isMouseExited in
+                    guard pid > 0,
+                          let event = CGEvent(
+                              mouseEventSource: nil,
+                              mouseType: .mouseMoved,
+                              mouseCursorPosition: location,
+                              mouseButton: .left
+                          ) else {
+                        return false
+                    }
+                    if isMouseExited {
+                        guard let exitedType = CGEventType(
+                            rawValue: DockStuckHoverPolicy.mouseExitedRawEventType
+                        ) else {
+                            return false
+                        }
+                        event.type = exitedType
+                    }
+                    event.postToPid(pid)
+                    return true
+                },
+                schedule: { delay, work in
+                    let item = DispatchWorkItem(block: work)
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + max(0, delay),
+                        execute: item
+                    )
+                    return { item.cancel() }
+                }
+            )
+        }
+    }
+
+    static let shared = DockStuckHoverController(environment: .live())
+
+    var isMissionControlActiveOverride: (() -> Bool)?
+
+    private let environment: Environment
+    private var generation: UInt64 = 0
+    private var cancelPendingStep2: (() -> Void)?
+
+    init(environment: Environment) {
+        self.environment = environment
+    }
+
+    func cancel() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.cancel()
+            }
+            return
+        }
+        generation &+= 1
+        cancelPendingStep2?()
+        cancelPendingStep2 = nil
+    }
+
+    @discardableResult
+    func clearStaleDockHover(on dockDisplayBounds: CGRect) -> Bool {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.clearStaleDockHover(on: dockDisplayBounds)
+            }
+            return false
+        }
+        return clearStaleDockHoverOnMain(
+            on: dockDisplayBounds,
+            orientation: environment.dockOrientation()
+        )
+    }
+
+    @discardableResult
+    private func clearStaleDockHoverOnMain(
+        on dockDisplayBounds: CGRect,
+        orientation: String
+    ) -> Bool {
+        // Coalesce rapid calls: retire any prior pending Step 2 before
+        // evaluating the fresh Step 1 guard.
+        generation &+= 1
+        cancelPendingStep2?()
+        cancelPendingStep2 = nil
+
+        let currentGeneration = generation
+        guard let pointer = environment.livePointer() else { return false }
+        guard DockStuckHoverPolicy.shouldClearStaleDockHover(
+            pointer: pointer,
+            dockDisplayBounds: dockDisplayBounds,
+            orientation: orientation,
+            pressedMouseButtons: environment.pressedMouseButtons(),
+            isMissionControlActive: currentMissionControlActive()
+        ) else {
+            return false
+        }
+        guard let dockPID = environment.dockPID(), dockPID > 0 else { return false }
+
+        let outsidePt = DockStuckHoverPolicy.outsidePoint(
+            for: dockDisplayBounds,
+            orientation: orientation
+        )
+        guard environment.postEventToDock(dockPID, outsidePt, false) else {
+            return false
+        }
+
+        cancelPendingStep2 = environment.schedule(DockStuckHoverPolicy.stepDelay) { [weak self] in
+            guard let self, self.generation == currentGeneration else { return }
+            self.cancelPendingStep2 = nil
+
+            guard let latestPointer = self.environment.livePointer() else { return }
+            let latestOrientation = self.environment.dockOrientation()
+            guard DockStuckHoverPolicy.shouldClearStaleDockHover(
+                pointer: latestPointer,
+                dockDisplayBounds: dockDisplayBounds,
+                orientation: latestOrientation,
+                pressedMouseButtons: self.environment.pressedMouseButtons(),
+                isMissionControlActive: self.currentMissionControlActive()
+            ) else {
+                return
+            }
+            guard let currentDockPID = self.environment.dockPID(),
+                  currentDockPID == dockPID else {
+                return
+            }
+            let latestOutsidePt = DockStuckHoverPolicy.outsidePoint(
+                for: dockDisplayBounds,
+                orientation: latestOrientation
+            )
+            _ = self.environment.postEventToDock(dockPID, latestOutsidePt, true)
+        }
+        return true
+    }
+
+    @discardableResult
+    func clearDockHoverAfterWarpIfNeeded(
+        from sourcePointer: CGPoint,
+        to destinationPointer: CGPoint
+    ) -> Bool {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.clearDockHoverAfterWarpIfNeeded(
+                    from: sourcePointer,
+                    to: destinationPointer
+                )
+            }
+            return false
+        }
+
+        guard environment.pressedMouseButtons() == 0,
+              !currentMissionControlActive() else {
+            return false
+        }
+        let orientation = environment.dockOrientation()
+        guard let dockDisplayBounds = environment.dockDisplayBoundsForWarp(
+            sourcePointer,
+            orientation
+        ) else {
+            return false
+        }
+        guard DockStuckHoverPolicy.shouldClearDockHoverAfterWarp(
+            from: sourcePointer,
+            to: destinationPointer,
+            dockDisplayBounds: dockDisplayBounds,
+            orientation: orientation,
+            pressedMouseButtons: environment.pressedMouseButtons(),
+            isMissionControlActive: currentMissionControlActive()
+        ) else {
+            return false
+        }
+        return clearStaleDockHoverOnMain(
+            on: dockDisplayBounds,
+            orientation: orientation
+        )
+    }
+
+    private func currentMissionControlActive() -> Bool {
+        isMissionControlActiveOverride?() ?? environment.isMissionControlActive()
     }
 }

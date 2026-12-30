@@ -1,7 +1,6 @@
 import Cocoa
 import Carbon
 import QuartzCore
-import SwiftUI
 
 final class OnboardingKeyboardSettingsView: NSView {
     // Callbacks
@@ -43,6 +42,8 @@ final class OnboardingKeyboardSettingsView: NSView {
     private let leftHandStack = NSStackView()
     private var rightHandRows: [DockSettingKeyRebindRowView] = []
     private var leftHandRows: [DockSettingKeyRebindRowView] = []
+    private let rightOptionArrowLabel = NSTextField(labelWithString: "Switch Desktops (Right ⌥ + ←/→)")
+    private let rightOptionArrowSwitch = DockMenuSwitch()
     private let resetButton = NSButton()
     // Takes the button's place to ask first, like "Reset Shortcuts to Defaults"
     // in the menu.
@@ -137,7 +138,7 @@ final class OnboardingKeyboardSettingsView: NSView {
         keyboardNavigationCard.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.38).cgColor
 
         masterToggle.translatesAutoresizingMaskIntoConstraints = false
-        masterToggle.swiftUIControlSize = .regular
+        masterToggle.controlSize = .regular
         masterToggle.showsLabel = true
         masterToggle.detailLabel = "Control Spaces and switch desktops using hotkeys"
         masterToggle.state = KeyboardNavigationPreferences.isEnabled ? .on : .off
@@ -518,6 +519,36 @@ final class OnboardingKeyboardSettingsView: NSView {
             rightHandRows.append(row)
         }
 
+        let rightOptionArrowRow = NSStackView()
+        rightOptionArrowRow.orientation = .horizontal
+        rightOptionArrowRow.alignment = .centerY
+        rightOptionArrowRow.distribution = .fill
+        rightOptionArrowRow.edgeInsets = NSEdgeInsets(top: 0, left: 18, bottom: 0, right: 12)
+        rightOptionArrowRow.spacing = 12
+        rightOptionArrowRow.translatesAutoresizingMaskIntoConstraints = false
+
+        rightOptionArrowLabel.font = .menuFont(ofSize: 13)
+        rightOptionArrowLabel.lineBreakMode = .byTruncatingTail
+        rightOptionArrowLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        rightOptionArrowLabel.setAccessibilityElement(false)
+
+        rightOptionArrowSwitch.controlSize = .small
+        rightOptionArrowSwitch.state = KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled ? .on : .off
+        rightOptionArrowSwitch.target = self
+        rightOptionArrowSwitch.action = #selector(handleRightOptionArrowSwitchChanged(_:))
+        rightOptionArrowSwitch.setAccessibilityLabel("Switch Desktops (Right Option + Left or Right Arrow)")
+        rightOptionArrowSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        rightOptionArrowSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let rightOptionEnabled = isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled
+        rightOptionArrowSwitch.isEnabled = rightOptionEnabled
+        rightOptionArrowLabel.textColor = rightOptionEnabled ? .labelColor : .secondaryLabelColor
+
+        rightOptionArrowRow.addArrangedSubview(rightOptionArrowLabel)
+        rightOptionArrowRow.addArrangedSubview(rightOptionArrowSwitch)
+        rightOptionArrowRow.heightAnchor.constraint(equalToConstant: shortcutRowHeight).isActive = true
+        rightHandStack.addArrangedSubview(rightOptionArrowRow)
+
         // Left Hand Rows
         leftHandRows.removeAll()
         for subview in leftHandStack.arrangedSubviews {
@@ -577,6 +608,10 @@ final class OnboardingKeyboardSettingsView: NSView {
             )
             row.setControlEnabled(isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
         }
+        let rightOptionEnabled = isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled
+        rightOptionArrowSwitch.state = KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled ? .on : .off
+        rightOptionArrowSwitch.isEnabled = rightOptionEnabled
+        rightOptionArrowLabel.textColor = rightOptionEnabled ? .labelColor : .secondaryLabelColor
         for row in leftHandRows {
             let sc1 = settings.shortcut(for: .leftHand, action: row.actionType, slot: 1)
             row.updateShortcuts(
@@ -603,6 +638,9 @@ final class OnboardingKeyboardSettingsView: NSView {
         for row in rightHandRows {
             row.setControlEnabled(isEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
         }
+        let rightOptionEnabled = isEnabled && KeyboardNavigationPreferences.isRightHandEnabled
+        rightOptionArrowSwitch.isEnabled = rightOptionEnabled
+        rightOptionArrowLabel.textColor = rightOptionEnabled ? .labelColor : .secondaryLabelColor
         for row in leftHandRows {
             row.setControlEnabled(isEnabled && KeyboardNavigationPreferences.isLeftHandEnabled)
         }
@@ -614,6 +652,11 @@ final class OnboardingKeyboardSettingsView: NSView {
         let hand: NavigationHand = sender === leftHandOption.handToggle ? .leftHand : .rightHand
         KeyboardNavigationPreferences.setHandEnabled(hand, enabled: sender.state == .on)
         refreshRows()
+        onShortcutChanged?()
+    }
+
+    @objc private func handleRightOptionArrowSwitchChanged(_ sender: DockMenuSwitch) {
+        KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled = sender.state == .on
         onShortcutChanged?()
     }
 
@@ -865,7 +908,7 @@ private final class KeyboardHandOptionCardView: NSView {
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        handToggle.swiftUIControlSize = .small
+        handToggle.controlSize = .small
         handToggle.showsLabel = false
         handToggle.setAccessibilityLabel(accessibilityLabel)
         handToggle.translatesAutoresizingMaskIntoConstraints = false

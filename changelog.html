@@ -9,6 +9,31 @@
     </style>
 </head>
 <body>
+    <h3>Version 2.2.1 <span style="font-weight: normal;">(12-30-26)</span></h3>
+    <h4>New Features</h4>
+    <ul>
+        <li><b>Switch Desktops with Right Option + ←/→:</b> A new Right Hand option in "Keyboard Navigation" (and setup, off by default) switches directly to the adjacent desktop using Right Option + Left/Right Arrow while leaving Left Option + arrows untouched for word navigation.</li>
+        <li><b>Delete Desktop with Right Option + /:</b> A new Right Hand option in "Keyboard Navigation" (off by default) closes the current desktop directly using Right Option + / without opening the DockAway menu, leaving Left Option + / untouched.</li>
+        <li><b>Desktop Edge Bounce on Boundary Swipes:</b> Swiping past the first or last desktop now shows the "Desktop Change Popup" with a directional edge bounce so you can immediately tell you've reached the end.</li>
+        <li><b>Keep Menu Open on New Desktop:</b> A new setting in "DockAway Settings" (off by default) lets the DockAway menu stay open after adding a desktop with "+"; when off, adding a desktop closes the menu and switches straight to the new desktop.</li>
+    </ul>
+    <h4>Improvements</h4>
+    <ul>
+        <li><b>Dramatically Lower Battery, Memory &amp; Graphics Usage:</b> Overhauled DockAway's background monitoring, menu loading, native AppKit switches, input handling, and "Black Out Menu Bar" rendering to bring idle power usage down to near 0 mW while slashing memory usage and cutting WindowServer graphics memory per display by over 90%.</li>
+        <li><b>Redesigned Desktop Change Popup Animations, Liquid Glass &amp; Notch Layering:</b> The "Desktop Change Popup" now features a clearer translucent Liquid Glass finish with a subtle tapered rim, glides in along your swipe direction at 120 Hz, slides desktop numbers horizontally like a carousel, smoothly tucks and blooms app icons once you land, collapses upward into a circular glass orb inside the notch when hiding, and stays visible above notch overlay apps like Droppy.</li>
+        <li><b>Open Closed Chrome &amp; Chromium Browsers on Current Desktop:</b> "Open Web Apps &amp; Finder on Active Desktop" now also launches closed Chromium browsers (Google Chrome, Brave, Edge, Vivaldi, Opera, and Arc) directly on your current desktop when clicked in the Dock instead of pulling you back to their previous desktop, while keeping your restored tabs and respecting explicit macOS desktop assignments.</li>
+        <li><b>Black Out Menu Bar for Side-by-Side Windows:</b> "Black Out Menu Bar for Filled Screens" now activates when two or more tiled windows fill the screen together (such as side-by-side Chrome windows), not only for a single maximized window.</li>
+        <li><b>Normal-Level Setup Window:</b> The onboarding window no longer floats on top of every other app, and the DockAway menu shows a "Show Setup" option if you want to bring it back to the front.</li>
+        <li><b>Focus Delay Default &amp; Seconds Display:</b> "Focus Delay" under "Focus on Hover" now defaults to 0.5 seconds on a fresh install and displays in seconds instead of milliseconds.</li>
+    </ul>
+    <h4>Bug Fixes</h4>
+    <ul>
+        <li><b>Dock No Longer Gets Stuck Visible After Switching Desktops:</b> Switching desktops or teleporting the cursor no longer leaves macOS's Dock stuck popped up with a lingering hovered icon until you manually move the pointer over it.</li>
+        <li><b>More Consistent Force Click Middle-Click Without Dictionary Pop-Ups:</b> "Middle Click with Force Click" now absorbs slight fingertip roll while pressing down, triggers more reliably without turning into unintended long presses, and suppresses macOS's Look Up / Dictionary pop-up.</li>
+        <li><b>Focus on Hover Between Same-App Windows (Chrome &amp; Electron):</b> Hovering between two or more windows of Google Chrome or Electron apps now reliably switches focus to the window under your pointer.</li>
+        <li><b>Black Menu Bar No Longer Lingers on New Empty Desktops:</b> Creating and switching to a new empty desktop via DockAway no longer leaves the black menu bar stuck visible on that empty desktop.</li>
+    </ul>
+
     <h3>Version 2.2 <span style="font-weight: normal;">(12-25-26)</span></h3>
     <h4>New Features</h4>
     <ul>

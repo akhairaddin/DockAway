@@ -54,8 +54,9 @@ private final class HoverFocusWithoutRaiseBridge {
         )
     }
 
-    func focus(_ window: AXUIElement, processIdentifier: pid_t) -> Bool {
+    func focus(_ window: AXUIElement, processIdentifier: pid_t, allowRaiseWithinApp: Bool) -> Bool {
         focusGeneration &+= 1
+        let generation = focusGeneration
         guard let getProcess, let setFrontProcess, let postEvent,
               let windowID = window.windowID else {
             return false
@@ -69,7 +70,7 @@ private final class HoverFocusWithoutRaiseBridge {
             return false
         }
 
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == processIdentifier,
+        if MainActor.assumeIsolated({ FrontmostAppTracker.shared.frontmostPID }) == processIdentifier,
            let focusedWindow = Self.focusedWindow(for: processIdentifier) {
             if let focusedWindowID = focusedWindow.windowID {
                 if focusedWindowID == windowID {
@@ -84,12 +85,11 @@ private final class HoverFocusWithoutRaiseBridge {
                 // WindowServer needs a moment between deactivating the old
                 // window and activating the new one. Wait off the main thread's
                 // clock so DockAway's event taps keep handling input meanwhile.
-                let generation = focusGeneration
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [self] in
                     // Skip if a newer request took over, or the user has
                     // switched to another app in the meantime.
                     guard generation == focusGeneration,
-                          NSWorkspace.shared.frontmostApplication?.processIdentifier == processIdentifier
+                          MainActor.assumeIsolated({ FrontmostAppTracker.shared.frontmostPID }) == processIdentifier
                     else { return }
                     var process = process
                     Self.postWindowFocusChange(
@@ -99,9 +99,19 @@ private final class HoverFocusWithoutRaiseBridge {
                         postEvent: postEvent
                     )
                     if !makeFront(windowID: windowID, process: &process) {
-                        FocusOnHoverController.focusWithAccessibility(
-                            window,
-                            processIdentifier: processIdentifier
+                        MainActor.assumeIsolated {
+                            FocusOnHoverController.focusWithAccessibility(
+                                window,
+                                processIdentifier: processIdentifier,
+                                allowRaiseWithinApp: allowRaiseWithinApp
+                            )
+                        }
+                    } else {
+                        scheduleVerification(
+                            window: window,
+                            processIdentifier: processIdentifier,
+                            generation: generation,
+                            allowRaiseWithinApp: allowRaiseWithinApp
                         )
                     }
                 }
@@ -109,7 +119,45 @@ private final class HoverFocusWithoutRaiseBridge {
             }
         }
 
-        return makeFront(windowID: windowID, process: &process)
+        guard makeFront(windowID: windowID, process: &process) else {
+            return false
+        }
+        scheduleVerification(
+            window: window,
+            processIdentifier: processIdentifier,
+            generation: generation,
+            allowRaiseWithinApp: allowRaiseWithinApp
+        )
+        return true
+    }
+
+    private func scheduleVerification(
+        window: AXUIElement,
+        processIdentifier: pid_t,
+        generation: Int,
+        allowRaiseWithinApp: Bool
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [self] in
+            guard generation == focusGeneration,
+                  MainActor.assumeIsolated({ FrontmostAppTracker.shared.frontmostPID }) == processIdentifier
+            else { return }
+            if !Self.focusedWindowMatches(window, processIdentifier: processIdentifier) {
+                MainActor.assumeIsolated {
+                    FocusOnHoverController.focusWithAccessibility(
+                        window,
+                        processIdentifier: processIdentifier,
+                        allowRaiseWithinApp: allowRaiseWithinApp
+                    )
+                }
+            }
+        }
+    }
+
+    static func focusedWindowMatches(_ window: AXUIElement, processIdentifier: pid_t) -> Bool {
+        guard let focused = focusedWindow(for: processIdentifier) else { return false }
+        if CFEqual(focused, window) { return true }
+        if let targetID = window.windowID, focused.windowID == targetID { return true }
+        return false
     }
 
     private func makeFront(windowID: CGWindowID, process: inout ProcessSerialNumberValue) -> Bool {
@@ -174,6 +222,7 @@ private final class HoverFocusWithoutRaiseBridge {
 
     private static func focusedWindow(for processIdentifier: pid_t) -> AXUIElement? {
         let application = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.08)
         return application.element(kAXFocusedWindowAttribute)
             ?? application.element(kAXMainWindowAttribute)
     }
@@ -231,6 +280,41 @@ struct FocusOnHoverDecision {
         }
         return subrole == kAXDialogSubrole as String
             || subrole == kAXSystemDialogSubrole as String
+    }
+
+    enum FocusedWindowResolution: Equatable {
+        case focused
+        case notFocused
+        case unknown
+    }
+
+    /// Decides whether `candidate` is already focused from the frontmost app's
+    /// `kAXFocusedWindowAttribute` and `kAXMainWindowAttribute`. Returning
+    /// `.notFocused` stops `isFocused` from falling back to WindowServer z-order,
+    /// which remains stale under focus-without-raise.
+    static func focusedWindowResolution(
+        hasFocusedWindow: Bool,
+        focusedMatchesCandidate: Bool,
+        focusedIsRelatedToCandidate: Bool,
+        focusedIsTransient: Bool,
+        focusedOverlapsCandidate: Bool,
+        hasMainWindow: Bool,
+        mainMatchesCandidate: Bool,
+        mainIsRelatedToCandidate: Bool
+    ) -> FocusedWindowResolution {
+        if hasFocusedWindow {
+            if focusedMatchesCandidate || focusedIsRelatedToCandidate {
+                return .focused
+            }
+            if focusedIsTransient {
+                return focusedOverlapsCandidate ? .focused : .notFocused
+            }
+            return .notFocused
+        }
+        if hasMainWindow {
+            return (mainMatchesCandidate || mainIsRelatedToCandidate) ? .focused : .notFocused
+        }
+        return .unknown
     }
 
     /// Whether the app's topmost window shows the hovered window is already
@@ -372,12 +456,26 @@ final class FocusOnHoverController {
     static let waitsForPointerToStopPreferenceKey = "activateWindowsOnHoverWaitForPointerToStop"
     static let raisesWindowPreferenceKey = "raiseWindowOnHoverActivation"
     static let protectedBundleIdentifiersPreferenceKey = "hoverActivationProtectedBundleIdentifiers"
-    static let defaultDelay: TimeInterval = 0.4
+    static let defaultDelay: TimeInterval = 0.5
     static let pointerStationaryFloor: TimeInterval = 0.15
+
+    private enum CandidateWindowKey: Equatable {
+        case windowID(CGWindowID)
+        case hash(CFHashCode)
+    }
 
     private struct CandidateToken: Equatable {
         let processIdentifier: pid_t
-        let windowHash: CFHashCode
+        let windowKey: CandidateWindowKey
+
+        init(processIdentifier: pid_t, window: AXUIElement) {
+            self.processIdentifier = processIdentifier
+            if let windowID = window.windowID {
+                self.windowKey = .windowID(windowID)
+            } else {
+                self.windowKey = .hash(CFHash(window))
+            }
+        }
     }
 
     private struct Candidate {
@@ -387,6 +485,15 @@ final class FocusOnHoverController {
     }
 
     private var timer: Timer?
+    private var desiredEnabled = false
+    private var isSuspended = false
+    private var isRunning = false
+    private var globalActivityMonitor: Any?
+    private var localActivityMonitor: Any?
+    private var frontmostObserverToken: UUID?
+    private var pendingMoveCheck: DispatchWorkItem?
+    private var nextMovePollAt: TimeInterval = 0
+    private var lastPointerMoveAt: TimeInterval = 0
     private var candidate: Candidate?
     private var candidateStartedAt: TimeInterval = 0
     private var lastFocusedToken: CandidateToken?
@@ -470,12 +577,44 @@ final class FocusOnHoverController {
     }
 
     func setEnabled(_ enabled: Bool) {
-        enabled ? start() : stop()
+        desiredEnabled = enabled
+        enabled && !isSuspended ? start() : stopMonitoring()
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        guard isSuspended != suspended else { return }
+        isSuspended = suspended
+        if suspended {
+            stopMonitoring()
+        } else if desiredEnabled {
+            start()
+        }
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        desiredEnabled = false
+        stopMonitoring()
+    }
+
+    private func stopMonitoring() {
+        isRunning = false
+        disarmTimer()
+        pendingMoveCheck?.cancel()
+        pendingMoveCheck = nil
+        nextMovePollAt = 0
+        lastPointerMoveAt = 0
+        if let globalActivityMonitor {
+            NSEvent.removeMonitor(globalActivityMonitor)
+            self.globalActivityMonitor = nil
+        }
+        if let localActivityMonitor {
+            NSEvent.removeMonitor(localActivityMonitor)
+            self.localActivityMonitor = nil
+        }
+        if let frontmostObserverToken {
+            FrontmostAppTracker.shared.removeObserver(frontmostObserverToken)
+            self.frontmostObserverToken = nil
+        }
         if let defaultsObserver {
             NotificationCenter.default.removeObserver(defaultsObserver)
         }
@@ -493,15 +632,93 @@ final class FocusOnHoverController {
         resetCandidate()
     }
 
+    private func disarmTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func scheduleWake(after delay: TimeInterval, tolerance: TimeInterval? = nil) {
+        guard isRunning else { return }
+        disarmTimer()
+        let clamped = max(0.01, delay)
+        let wakeTimer = Timer(timeInterval: clamped, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.timer = nil
+                self.poll()
+            }
+        }
+        wakeTimer.tolerance = tolerance ?? min(0.05, clamped * 0.2)
+        timer = wakeTimer
+        RunLoop.main.add(wakeTimer, forMode: .common)
+    }
+
+    private func scheduleImmediateWake() {
+        guard isRunning, pendingMoveCheck == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay = max(0, nextMovePollAt - now)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else { return }
+                self.pendingMoveCheck = nil
+                self.nextMovePollAt = ProcessInfo.processInfo.systemUptime + 0.04
+                self.poll()
+            }
+        }
+        pendingMoveCheck = work
+        if delay <= 0.005 {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func handlePointerOrInputEvent(_ event: NSEvent) {
+        guard isRunning else { return }
+        if event.type == .scrollWheel {
+            // Do not poll at 25 Hz while scrolling; wake once after scroll settles.
+            pendingMoveCheck?.cancel()
+            pendingMoveCheck = nil
+            candidate = nil
+            candidateStartedAt = ProcessInfo.processInfo.systemUptime
+            evaluationPolicy.invalidate()
+            scheduleWake(after: ScrollActivity.rest + 0.02, tolerance: 0.05)
+            return
+        }
+        if event.type == .mouseMoved, Self.settings.waitsForPointerToStop {
+            // With "Wait for Pointer to Stop", skip WindowServer/AX hit-tests
+            // while moving and fire once the pointer rests for effectiveDelay.
+            let now = ProcessInfo.processInfo.systemUptime
+            pendingMoveCheck?.cancel()
+            pendingMoveCheck = nil
+            previousPointer = nil
+            lastPointerMoveAt = now
+            candidate = nil
+            candidateStartedAt = now
+            evaluationPolicy.invalidate()
+            let settleDelay = FocusOnHoverDecision.effectiveDelay(
+                configuredDelay: Self.settings.delay,
+                waitsForPointerToStop: true,
+                stationaryFloor: Self.pointerStationaryFloor
+            )
+            scheduleWake(after: max(0.04, settleDelay), tolerance: 0.015)
+            return
+        }
+        scheduleImmediateWake()
+    }
+
     func beginSpaceTransition() {
-        guard timer != nil else { return }
-        spaceTransitionSuppressUntil = ProcessInfo.processInfo.systemUptime + 1.0
+        guard isRunning else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        spaceTransitionSuppressUntil = now + 1.0
         spaceTransitionPointer = CGEvent(source: nil)?.location
         resetCandidate()
+        scheduleWake(after: 1.02, tolerance: 0.05)
     }
 
     private func start() {
-        guard timer == nil, AccessibilityTrust.isTrustedForAllApplications() else { return }
+        guard !isRunning, !isSuspended, AccessibilityTrust.isTrustedForAllApplications() else { return }
+        isRunning = true
         // Every preference writer lives in this process.
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
@@ -511,7 +728,10 @@ final class FocusOnHoverController {
             MainActor.assumeIsolated {
                 let previousSettings = Self.cachedSettings
                 Self.cachedSettings = nil
-                if previousSettings != Self.settings { self?.resetCandidate() }
+                if previousSettings != Self.settings {
+                    self?.resetCandidate()
+                    self?.scheduleImmediateWake()
+                }
             }
         }
         runningApplicationsObservation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
@@ -519,32 +739,42 @@ final class FocusOnHoverController {
                 MainActor.assumeIsolated {
                     self?.authenticationPromptOwners.invalidate()
                     self?.resetCandidate()
+                    self?.scheduleImmediateWake()
                 }
             }
         }
+        frontmostObserverToken = FrontmostAppTracker.shared.addObserver { [weak self] _ in
+            self?.resetCandidate()
+            self?.scheduleImmediateWake()
+        }
         // Wake the cache immediately on helper launch/exit, even if the pointer
-        // is stationary. Existing helpers presenting a new dialog are found by
-        // the periodic WindowServer snapshot, not cached window visibility.
+        // is stationary. Existing helpers presenting a new dialog are checked
+        // gently only while such a helper process is actually running.
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification] {
+                     NSWorkspace.didWakeNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    if name != NSWorkspace.didActivateApplicationNotification {
+                    if name != NSWorkspace.activeSpaceDidChangeNotification {
                         self?.authenticationPromptOwners.invalidate()
                     }
                     self?.resetCandidate()
+                    self?.scheduleImmediateWake()
                 }
             })
         }
-        let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
+        let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseUp, .rightMouseUp, .otherMouseUp, .scrollWheel]
+        globalActivityMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
             MainActor.assumeIsolated {
-                self?.poll()
+                self?.handlePointerOrInputEvent(event)
             }
         }
-        timer.tolerance = 0.008
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
-        RunLoop.main.add(timer, forMode: .eventTracking)
+        localActivityMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handlePointerOrInputEvent(event)
+            }
+            return event
+        }
+        scheduleImmediateWake()
     }
 
     static func isAnyMenuOpen() -> Bool {
@@ -552,7 +782,7 @@ final class FocusOnHoverController {
     }
 
     private static func onScreenWindowInfo() -> [[String: Any]]? {
-        CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
     }
 
     private static func isAnyMenuOpen(in windowInfo: [[String: Any]]?) -> Bool {
@@ -595,10 +825,12 @@ final class FocusOnHoverController {
     }
 
     private func poll() {
+        guard isRunning else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard let pointer = CGEvent(source: nil)?.location else {
             previousPointer = nil
             resetCandidate()
+            disarmTimer()
             return
         }
 
@@ -608,9 +840,9 @@ final class FocusOnHoverController {
         )
         previousPointer = pointer
 
-
         if now < spaceTransitionSuppressUntil {
             resetCandidate()
+            scheduleWake(after: max(0.05, spaceTransitionSuppressUntil - now + 0.02), tolerance: 0.05)
             return
         }
         if !FocusOnHoverDecision.pointerMovedAfterSpaceTransition(
@@ -618,40 +850,49 @@ final class FocusOnHoverController {
             to: pointer
         ) {
             resetCandidate()
+            disarmTimer()
             return
         }
         spaceTransitionPointer = nil
 
         // While scrolling, nothing receives focus and the window server isn't
-        // asked; the dwell starts again once it stops.
+        // asked; wake once after scroll settles instead of ticking at 25 Hz.
         if ScrollActivity.isScrolling {
             candidate = nil
             candidateStartedAt = now
             evaluationPolicy.invalidate()
+            scheduleWake(after: ScrollActivity.rest + 0.02, tolerance: 0.05)
             return
-        }
-
-        // With "Wait for Pointer to Stop", nothing receives focus while the
-        // pointer moves, so the window snapshot and Accessibility hit-test
-        // wait until it rests. The dwell starts from the last moving tick,
-        // as it did when every tick restarted it.
-        if pointerIsMoving, Self.settings.waitsForPointerToStop {
-            candidate = nil
-            candidateStartedAt = now
-            evaluationPolicy.invalidate()
-            return
-        }
-
-        let frontmostApplication = NSWorkspace.shared.frontmostApplication
-        let buttonsPressed = NSEvent.pressedMouseButtons != 0
-        guard evaluationPolicy.shouldEvaluate(now: now, pointerMoved: pointerIsMoving,
-            pid: frontmostApplication?.processIdentifier, buttons: buttonsPressed) else { return }
-        func becomeIdle() {
-            evaluationPolicy.becomeIdle(now: now, pid: frontmostApplication?.processIdentifier, buttons: buttonsPressed)
         }
 
         let settings = Self.settings
-        let protected = frontmostApplication?.bundleIdentifier.map {
+        // With "Wait for Pointer to Stop", nothing receives focus while the
+        // pointer moves, so the window snapshot and Accessibility hit-test
+        // wait until it rests for effectiveDelay.
+        if pointerIsMoving, settings.waitsForPointerToStop {
+            candidate = nil
+            lastPointerMoveAt = now
+            candidateStartedAt = now
+            evaluationPolicy.invalidate()
+            let settleDelay = FocusOnHoverDecision.effectiveDelay(
+                configuredDelay: settings.delay,
+                waitsForPointerToStop: true,
+                stationaryFloor: Self.pointerStationaryFloor
+            )
+            scheduleWake(after: max(0.04, settleDelay), tolerance: 0.015)
+            return
+        }
+
+        let frontmostPID = FrontmostAppTracker.shared.frontmostPID
+        let frontmostBundleID = FrontmostAppTracker.shared.frontmostBundleIdentifier
+        let buttonsPressed = NSEvent.pressedMouseButtons != 0
+        guard !buttonsPressed else {
+            resetCandidate()
+            disarmTimer()
+            return
+        }
+
+        let protected = frontmostBundleID.map {
             Self.isProtected(bundleIdentifier: $0, userProtected: settings.protectedBundleIdentifiers)
         } ?? false
         // One WindowServer snapshot serves both window-level checks.
@@ -662,78 +903,115 @@ final class FocusOnHoverController {
             windowInfo = .some(info)
             return info
         }
-        let suppressed = isSuppressed?() == true || isAuthenticationPromptVisible(in: snapshot)
+        let externallySuppressed = isSuppressed?() == true
+        let authPromptVisible = !externallySuppressed && isAuthenticationPromptVisible(in: snapshot)
+        let suppressed = externallySuppressed || authPromptVisible
         let menuIsOpen = !suppressed && Self.isAnyMenuOpen(in: snapshot())
-        guard !suppressed, !menuIsOpen, !buttonsPressed, !protected else {
+
+        func settleIdle(retryAfter: TimeInterval? = nil) {
+            evaluationPolicy.becomeIdle(now: now, pid: frontmostPID, buttons: buttonsPressed)
+            if let retryAfter {
+                scheduleWake(after: retryAfter, tolerance: min(0.1, retryAfter * 0.25))
+            } else {
+                disarmTimer()
+            }
+        }
+
+        guard !suppressed, !menuIsOpen, !protected else {
             resetCandidate()
-            becomeIdle()
+            if externallySuppressed || authPromptVisible {
+                settleIdle(retryAfter: 0.35)
+            } else if menuIsOpen {
+                // Escape closes a menu without moving the mouse.
+                settleIdle(retryAfter: 0.25)
+            } else {
+                settleIdle()
+            }
             return
         }
 
         guard let hovered = Self.window(at: pointer, protectedBundleIdentifiers: settings.protectedBundleIdentifiers) else {
             resetCandidate()
-            becomeIdle()
+            settleIdle()
             return
         }
+
+        let effectiveDelay = FocusOnHoverDecision.effectiveDelay(
+            configuredDelay: settings.delay,
+            waitsForPointerToStop: settings.waitsForPointerToStop,
+            stationaryFloor: Self.pointerStationaryFloor
+        )
 
         if candidate?.token != hovered.token {
             candidate = hovered
-            candidateStartedAt = now
+            candidateStartedAt = (settings.waitsForPointerToStop && lastPointerMoveAt > 0)
+                ? lastPointerMoveAt
+                : now
             lastFocusedToken = nil
-            return
+            if effectiveDelay > 0, now - candidateStartedAt < effectiveDelay {
+                let remaining = max(0.01, effectiveDelay - (now - candidateStartedAt))
+                scheduleWake(after: remaining, tolerance: min(0.02, remaining * 0.15))
+                return
+            }
         }
-
 
         if settings.waitsForPointerToStop, pointerIsMoving {
             candidateStartedAt = now
+            scheduleWake(after: max(0.04, effectiveDelay), tolerance: 0.015)
             return
         }
 
         guard FocusOnHoverDecision.shouldFocus(
             now: now,
             candidateStartedAt: candidateStartedAt,
-            delay: FocusOnHoverDecision.effectiveDelay(
-                configuredDelay: settings.delay,
-                waitsForPointerToStop: settings.waitsForPointerToStop,
-                stationaryFloor: Self.pointerStationaryFloor
-            ),
+            delay: effectiveDelay,
             mouseButtonsPressed: buttonsPressed,
             suppressed: suppressed,
             frontmostApplicationIsProtected: protected,
             menuIsOpen: menuIsOpen
-        ) else { return }
+        ) else {
+            let remaining = max(0.01, effectiveDelay - (now - candidateStartedAt))
+            scheduleWake(after: remaining, tolerance: min(0.02, remaining * 0.15))
+            return
+        }
 
         if lastFocusedToken == hovered.token {
-            becomeIdle()
+            settleIdle()
             return
         }
 
         if Self.isFocused(hovered) {
-            becomeIdle()
+            settleIdle()
             return
         }
 
         // Without Bring Window to Front, leave apps that raise themselves when
         // focused alone while another app's window overlaps them.
-        if !Self.raisesWindow, Self.raisesItselfWhenFocused(hovered.application),
-           let windowID = hovered.window.windowID,
-           FocusOnHoverDecision.isCoveredByAnotherApp(
-               windowID: windowID,
-               ownerPID: hovered.application.processIdentifier,
-               windows: Self.stackedWindows(in: snapshot())
-           ) {
-            becomeIdle()
+        let coveredByAnotherApp: Bool
+        if !Self.raisesWindow, let windowID = hovered.window.windowID {
+            coveredByAnotherApp = FocusOnHoverDecision.isCoveredByAnotherApp(
+                windowID: windowID,
+                ownerPID: hovered.application.processIdentifier,
+                windows: Self.stackedWindows(in: snapshot())
+            )
+        } else {
+            coveredByAnotherApp = false
+        }
+        if !Self.raisesWindow, Self.raisesItselfWhenFocused(hovered.application), coveredByAnotherApp {
+            settleIdle()
             return
         }
 
-        focus(hovered)
+        let allowRaiseWithinApp = Self.raisesWindow || (!coveredByAnotherApp && hovered.window.windowID != nil)
+        focus(hovered, allowRaiseWithinApp: allowRaiseWithinApp)
         lastFocusedToken = hovered.token
         // Require a fresh dwell period if focusing failed or another utility
         // immediately restored focus.
         candidateStartedAt = now
+        settleIdle()
     }
 
-    private func focus(_ candidate: Candidate) {
+    private func focus(_ candidate: Candidate, allowRaiseWithinApp: Bool) {
         guard !candidate.application.isTerminated else {
             resetCandidate()
             return
@@ -803,7 +1081,8 @@ final class FocusOnHoverController {
 
         if HoverFocusWithoutRaiseBridge.shared.focus(
             candidate.window,
-            processIdentifier: candidate.application.processIdentifier
+            processIdentifier: candidate.application.processIdentifier,
+            allowRaiseWithinApp: allowRaiseWithinApp
         ) {
             return
         }
@@ -812,22 +1091,43 @@ final class FocusOnHoverController {
         // longer exposes the focus-only WindowServer symbols.
         Self.focusWithAccessibility(
             candidate.window,
-            processIdentifier: candidate.application.processIdentifier
+            processIdentifier: candidate.application.processIdentifier,
+            allowRaiseWithinApp: allowRaiseWithinApp
         )
     }
 
-    fileprivate static func focusWithAccessibility(_ window: AXUIElement, processIdentifier: pid_t) {
+    fileprivate static func focusWithAccessibility(
+        _ window: AXUIElement,
+        processIdentifier: pid_t,
+        allowRaiseWithinApp: Bool = false
+    ) {
         let applicationElement = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetMessagingTimeout(applicationElement, 0.12)
         _ = AXUIElementSetAttributeValue(
             applicationElement,
             kAXFocusedWindowAttribute as CFString,
             window
         )
+        _ = AXUIElementSetAttributeValue(
+            window,
+            kAXMainAttribute as CFString,
+            kCFBooleanTrue
+        )
+        if allowRaiseWithinApp,
+           !HoverFocusWithoutRaiseBridge.focusedWindowMatches(window, processIdentifier: processIdentifier) {
+            _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(
+                window,
+                kAXMainAttribute as CFString,
+                kCFBooleanTrue
+            )
+        }
     }
 
     private func resetCandidate() {
         candidate = nil
         candidateStartedAt = 0
+        lastPointerMoveAt = 0
         lastFocusedToken = nil
         evaluationPolicy.invalidate()
     }
@@ -896,7 +1196,7 @@ final class FocusOnHoverController {
             return Candidate(
                 token: CandidateToken(
                     processIdentifier: processIdentifier,
-                    windowHash: CFHash(window)
+                    window: window
                 ),
                 application: NSRunningApplication.current,
                 window: window
@@ -915,7 +1215,7 @@ final class FocusOnHoverController {
         return Candidate(
             token: CandidateToken(
                 processIdentifier: processIdentifier,
-                windowHash: CFHash(window)
+                window: window
             ),
             application: application,
             window: window
@@ -1034,32 +1334,58 @@ final class FocusOnHoverController {
             return nsWindow.isKeyWindow
         }
 
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard FrontmostAppTracker.shared.frontmostPID
                 == candidate.application.processIdentifier else { return false }
         let applicationElement = AXUIElementCreateApplication(
             candidate.application.processIdentifier
         )
         AXUIElementSetMessagingTimeout(applicationElement, 0.12)
-        let focusedWindow = applicationElement.element(kAXFocusedWindowAttribute)
-        if let focusedWindow {
-            if CFEqual(focusedWindow, candidate.window) { return true }
-            if isRelated(candidate.window, to: focusedWindow)
-                || FocusOnHoverDecision.isTransientWindowRole(
-                    focusedWindow.string(kAXRoleAttribute)
-                )
-                || FocusOnHoverDecision.isTransientWindowSubrole(
-                    focusedWindow.string(kAXSubroleAttribute)
-                ) {
+        let candidateWindowID = candidate.window.windowID
+        func matchesCandidate(_ other: AXUIElement) -> Bool {
+            CFEqual(other, candidate.window)
+                || (candidateWindowID != nil && other.windowID == candidateWindowID)
+        }
+        func windowsOverlap(_ first: AXUIElement, _ second: AXUIElement) -> Bool {
+            guard let p1 = first.point(kAXPositionAttribute),
+                  let s1 = first.size(kAXSizeAttribute),
+                  let p2 = second.point(kAXPositionAttribute),
+                  let s2 = second.size(kAXSizeAttribute) else {
                 return true
             }
+            return CGRect(origin: p1, size: s1).intersects(CGRect(origin: p2, size: s2))
         }
 
+        let focusedWindow = applicationElement.element(kAXFocusedWindowAttribute)
+        let focusedMatches = focusedWindow.map(matchesCandidate) ?? false
+        let focusedRelated = focusedWindow.map { !focusedMatches && isRelated(candidate.window, to: $0) } ?? false
+        let focusedTransient = focusedWindow.map {
+            FocusOnHoverDecision.isTransientWindowRole($0.string(kAXRoleAttribute))
+                || FocusOnHoverDecision.isTransientWindowSubrole($0.string(kAXSubroleAttribute))
+        } ?? false
+        let focusedOverlaps = (focusedTransient && focusedWindow != nil)
+            ? windowsOverlap(focusedWindow!, candidate.window)
+            : false
+
         let mainWindow = applicationElement.element(kAXMainWindowAttribute)
-        if let mainWindow {
-            if CFEqual(mainWindow, candidate.window) { return true }
-            if isRelated(candidate.window, to: mainWindow) {
-                return true
-            }
+        let mainMatches = mainWindow.map(matchesCandidate) ?? false
+        let mainRelated = mainWindow.map { !mainMatches && isRelated(candidate.window, to: $0) } ?? false
+
+        switch FocusOnHoverDecision.focusedWindowResolution(
+            hasFocusedWindow: focusedWindow != nil,
+            focusedMatchesCandidate: focusedMatches,
+            focusedIsRelatedToCandidate: focusedRelated,
+            focusedIsTransient: focusedTransient,
+            focusedOverlapsCandidate: focusedOverlaps,
+            hasMainWindow: mainWindow != nil,
+            mainMatchesCandidate: mainMatches,
+            mainIsRelatedToCandidate: mainRelated
+        ) {
+        case .focused:
+            return true
+        case .notFocused:
+            return false
+        case .unknown:
+            break
         }
 
         let candidateRole = candidate.window.string(kAXRoleAttribute)

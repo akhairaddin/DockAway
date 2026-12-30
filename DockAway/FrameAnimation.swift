@@ -127,3 +127,105 @@ final class EasedAnimation: NSObject {
         }
     }
 }
+
+/// Damped harmonic oscillator scalar integrated with 4 substeps per frame for
+/// smooth, velocity-preserving 120 Hz spring animations.
+struct SpringScalar: Equatable {
+    var value: CGFloat
+    var velocity: CGFloat
+    var target: CGFloat
+    var stiffness: CGFloat
+    var damping: CGFloat
+
+    init(
+        value: CGFloat,
+        target: CGFloat? = nil,
+        velocity: CGFloat = 0,
+        stiffness: CGFloat = 320,
+        damping: CGFloat = 25
+    ) {
+        self.value = value
+        self.target = target ?? value
+        self.velocity = velocity
+        self.stiffness = stiffness
+        self.damping = damping
+    }
+
+    var isSettled: Bool {
+        abs(value - target) < 0.05 && abs(velocity) < 0.5
+    }
+
+    var isScaleSettled: Bool {
+        abs(value - target) < 0.0005 && abs(velocity) < 0.005
+    }
+
+    mutating func step(dt: TimeInterval) {
+        let clamped = CGFloat(min(max(dt, 0), 1.0 / 20.0))
+        guard clamped > 0 else { return }
+        let substeps = 4
+        let h = clamped / CGFloat(substeps)
+        for _ in 0..<substeps {
+            let acceleration = -stiffness * (value - target) - damping * velocity
+            velocity += acceleration * h
+            value += velocity * h
+        }
+    }
+
+    mutating func snapToTarget() {
+        value = target
+        velocity = 0
+    }
+}
+
+/// Drives a per-frame callback at the display's full refresh rate (120 Hz on
+/// ProMotion), falling back to a 60 Hz timer while off-screen. Stops
+/// immediately when `onTick` returns `false`, leaving zero idle wakeups.
+@MainActor
+final class DisplayLinkDriver: NSObject {
+    private let onTick: @MainActor (_ dt: TimeInterval) -> Bool
+    private var displayLink: CADisplayLink?
+    private var fallbackTimer: Timer?
+    private var lastTimestamp: CFTimeInterval
+
+    init(view: NSView, onTick: @escaping @MainActor (_ dt: TimeInterval) -> Bool) {
+        self.onTick = onTick
+        self.lastTimestamp = CACurrentMediaTime()
+        super.init()
+        if view.window?.isVisible == true {
+            let link = view.displayLink(target: self, selector: #selector(displayLinkFired(_:)))
+            link.preferredFrameRateRange = .fullRefresh(for: view)
+            link.add(to: .main, forMode: .common)
+            link.add(to: .main, forMode: .eventTracking)
+            displayLink = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.advance(to: CACurrentMediaTime()) }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            RunLoop.main.add(timer, forMode: .eventTracking)
+            fallbackTimer = timer
+        }
+    }
+
+    func invalidate() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    @objc private func displayLinkFired(_ link: CADisplayLink) {
+        advance(to: link.targetTimestamp)
+    }
+
+    private func advance(to time: CFTimeInterval) {
+        guard displayLink != nil || fallbackTimer != nil else { return }
+        let dt = min(max(time - lastTimestamp, 1.0 / 240.0), 1.0 / 20.0)
+        lastTimestamp = time
+        withExtendedLifetime(self) {
+            if !onTick(dt) {
+                invalidate()
+            }
+        }
+    }
+}
