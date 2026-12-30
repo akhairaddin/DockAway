@@ -5938,6 +5938,7 @@ final class OnboardingPrimaryButton: NSButton {
             KeyboardNavigationPreferences.isRightOptionArrowSwitchEnabled = enabled
             self?.refreshRightOptionArrowSpaceSwitchController()
             self?.refreshKeyboardNavigationMenu()
+            self?.permissionSetupKeyboardSettingsView?.refreshRows()
         }
         rightOptionArrowRow.setControlEnabled(isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
         rightOptionArrowRow.autoresizingMask = [.width]
@@ -5957,6 +5958,7 @@ final class OnboardingPrimaryButton: NSButton {
             KeyboardNavigationPreferences.isRightOptionSlashDeleteEnabled = enabled
             self?.refreshRightOptionArrowSpaceSwitchController()
             self?.refreshKeyboardNavigationMenu()
+            self?.permissionSetupKeyboardSettingsView?.refreshRows()
         }
         rightOptionSlashRow.setControlEnabled(isNavEnabled && KeyboardNavigationPreferences.isRightHandEnabled)
         rightOptionSlashRow.autoresizingMask = [.width]

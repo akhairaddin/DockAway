@@ -85,6 +85,7 @@ final class DockMenuSwitch: NSControl {
 
         rootStack.orientation = .horizontal
         rootStack.alignment = .centerY
+        rootStack.distribution = .fill
         rootStack.spacing = 10
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         rootStack.addArrangedSubview(nativeSwitch)
