@@ -5,12 +5,12 @@
         <!-- 2.2.1 RELEASE -->
         <item>
             <title>2.2.1</title>
-            <pubDate>Wed, 30 Dec 2026 04:57:26 -0500</pubDate>
+            <pubDate>Wed, 30 Dec 2026 05:16:02 -0500</pubDate>
             <sparkle:fullReleaseNotesLink>https://akhairaddin.github.io/DockAway/changelog.html</sparkle:fullReleaseNotesLink>
             <sparkle:version>29</sparkle:version>
             <sparkle:shortVersionString>2.2.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/akhairaddin/DockAway/releases/download/2.2.1/DockAway-2.2.1.dmg" length="8828203" type="application/octet-stream" sparkle:edSignature="DgsToTfCaYoh8ukYFAdzQREBbUWKuU/D062T/NTS49vkqWuGoxAAb/hqfEQnQ5ZrwlPTXAswqbOfQWLfHnavDA==" />
+            <enclosure url="https://github.com/akhairaddin/DockAway/releases/download/2.2.1/DockAway-2.2.1.dmg" length="8824523" type="application/octet-stream" sparkle:edSignature="p4PASOPgXh16f8g1r5L+0Ib84qVdbmj/80nzPQyDJpPPR0O9Na9dRO/MFjM2dk6egLmLsf0Nm7F7v8SmagghAA==" />
             <sparkle:releaseNotesLink>https://akhairaddin.github.io/DockAway/changelog.html</sparkle:releaseNotesLink>
         </item>
         <!-- 2.2 RELEASE -->
